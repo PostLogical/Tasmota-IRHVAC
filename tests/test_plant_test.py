@@ -250,6 +250,100 @@ class TestResults:
         assert results["k_u"].source == "plant_test"
 
 
+class TestTauHpMode:
+    """Tests for the ``mode='tau_hp'`` fixed-duration step-response variant.
+
+    Validates the contract that distinguishes τ_hp mode from the legacy
+    τ_slow relay-feedback protocol:
+      1. ``start(mode='tau_hp', ...)`` requires ``half_cycle_minutes``
+      2. Each half-cycle runs for exactly ``half_cycle_minutes``,
+         independent of midpoint crossings
+      3. After ``n_cycles`` complete cycles, the test transitions
+         directly to ``complete`` (no step-hold phase)
+    """
+
+    def test_start_requires_half_cycle_minutes(self):
+        """``mode='tau_hp'`` without ``half_cycle_minutes`` is an error."""
+        p = PlantTestProvider()
+        with pytest.raises(ValueError, match="half_cycle_minutes"):
+            p.start(
+                baseline_setpoint_c=22, amplitude_c=2, current_c=21.5,
+                comfort_min_c=15.0, comfort_max_c=30.0, n_cycles=3,
+                mode="tau_hp",
+            )
+
+    def test_start_rejects_unknown_mode(self):
+        p = PlantTestProvider()
+        with pytest.raises(ValueError, match="must be 'tau_slow' or 'tau_hp'"):
+            p.start(
+                baseline_setpoint_c=22, amplitude_c=2, current_c=21.5,
+                comfort_min_c=15.0, comfort_max_c=30.0,
+                mode="nonsense",
+            )
+
+    def test_half_cycle_advances_on_fixed_duration(self):
+        """In τ_hp mode, the relay_high → relay_low transition happens at
+        exactly ``half_cycle_minutes``, regardless of whether the room
+        temperature crossed the midpoint."""
+        p = PlantTestProvider()
+        p.start(
+            baseline_setpoint_c=22, amplitude_c=2, current_c=21.5,
+            comfort_min_c=15.0, comfort_max_c=30.0, n_cycles=3,
+            mode="tau_hp", half_cycle_minutes=15.0,
+        )
+        # First tick — still in relay_high; room hasn't moved at all
+        cmd = p.tick(0.0, 21.5)
+        assert cmd.phase == "relay_high"
+        assert cmd.setpoint_c == 24
+
+        # 10 minutes elapsed — still in relay_high (< 15 min dwell)
+        cmd = p.tick(600.0, 21.5)
+        assert cmd.phase == "relay_high"
+
+        # 16 minutes elapsed — transition to relay_low (even though room
+        # temp never crossed the midpoint of 21.5)
+        cmd = p.tick(16 * 60.0, 21.5)
+        assert cmd.phase == "relay_low"
+        assert cmd.setpoint_c == 20
+
+    def test_completes_after_n_cycles_no_step_hold(self):
+        """τ_hp mode skips the step-hold phase entirely."""
+        p = PlantTestProvider()
+        p.start(
+            baseline_setpoint_c=22, amplitude_c=2, current_c=21.5,
+            comfort_min_c=15.0, comfort_max_c=30.0, n_cycles=2,
+            mode="tau_hp", half_cycle_minutes=10.0,
+        )
+        # Walk through 2 cycles = 4 half-cycles × 10 min each = 40 min.
+        # Tick every minute, current_c held constant.
+        for t_min in range(1, 45):
+            cmd = p.tick(t_min * 60.0, 21.5)
+            if cmd.phase == "complete":
+                # Should complete somewhere around t=40 min (after 4
+                # half-cycles); allow ±2 min for tick-grain rounding.
+                assert 38 <= t_min <= 42, (
+                    f"τ_hp test completed at t={t_min}min; expected ~40"
+                )
+                break
+        else:
+            pytest.fail("τ_hp test never completed after 4 half-cycles")
+
+    def test_tau_slow_mode_unchanged_by_default(self):
+        """Sanity: default mode is still ``tau_slow`` and behaves as the
+        legacy Åström-Hägglund test — phase transitions wait for midpoint
+        crossings (not fixed duration)."""
+        p = PlantTestProvider()
+        p.start(
+            baseline_setpoint_c=22, amplitude_c=2, current_c=21.5,
+            comfort_min_c=15.0, comfort_max_c=30.0, n_cycles=2,
+        )
+        # 20 min with the room never crossing midpoint — should still be
+        # in relay_high (τ_slow waits for the crossing, doesn't use a
+        # fixed duration).
+        cmd = p.tick(20 * 60.0, 21.5)
+        assert cmd.phase == "relay_high"
+
+
 class TestPlantTestOrchestration:
     """Integration with PlantIdentifier."""
 

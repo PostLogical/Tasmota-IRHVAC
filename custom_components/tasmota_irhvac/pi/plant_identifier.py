@@ -421,8 +421,16 @@ class PlantIdentifier:
         comfort_min_c: float,
         comfort_max_c: float,
         n_cycles: int = 4,
+        mode: str = "tau_slow",
+        half_cycle_minutes: float | None = None,
     ) -> None:
-        """Start an active plant identification test."""
+        """Start an active plant identification test.
+
+        See :meth:`PlantTestProvider.start` for ``mode`` and
+        ``half_cycle_minutes`` semantics (``"tau_slow"`` = legacy
+        Åström-Hägglund relay; ``"tau_hp"`` = fixed-duration step
+        responses for HP first-order-lag identification).
+        """
         if not self._enabled:
             return
         # Cancel any passive observations
@@ -437,6 +445,8 @@ class PlantIdentifier:
             comfort_max_c=comfort_max_c,
             n_cycles=n_cycles,
             response_lag=self._response_lag,
+            mode=mode,
+            half_cycle_minutes=half_cycle_minutes,
         )
 
     def tick_plant_test(

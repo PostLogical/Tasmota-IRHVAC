@@ -56,6 +56,17 @@ class PlantTestProvider:
         self._comfort_max_c: float = 50.0
         self._n_cycles: int = 4
         self._response_lag: float = 15.0
+        # Mode selector. ``tau_slow`` is the legacy Åström-Hägglund relay-
+        # feedback test (crossing-triggered half-cycles + step-hold phase
+        # for area-method τ_slow). ``tau_hp`` is a fixed-duration step-
+        # response sequence designed for HP first-order-lag identification:
+        # each half-cycle runs exactly ``_half_cycle_minutes`` regardless
+        # of midpoint crossing, and the step-hold phase is skipped. The
+        # Fisher info on τ_hp is concentrated in the first ~3·τ_hp after
+        # each step, so a short fixed-duration probe captures it cheaply
+        # without waiting for the slower envelope-driven oscillation.
+        self._mode: str = "tau_slow"
+        self._half_cycle_minutes: float | None = None
 
         # State
         self._active: bool = False
@@ -102,14 +113,38 @@ class PlantTestProvider:
         comfort_max_c: float,
         n_cycles: int = 4,
         response_lag: float = 15.0,
+        mode: str = "tau_slow",
+        half_cycle_minutes: float | None = None,
     ) -> None:
-        """Start the relay test."""
+        """Start the relay test.
+
+        ``mode`` selects the protocol:
+        - ``"tau_slow"`` (default, legacy): Åström-Hägglund relay feedback —
+          half-cycles end on midpoint crossing, followed by a step-hold
+          phase that feeds the τ_slow area method.
+        - ``"tau_hp"``: fixed-duration step responses tuned for HP first-
+          order-lag identification. Each half-cycle runs for exactly
+          ``half_cycle_minutes`` (must be provided), midpoint crossings are
+          recorded for diagnostics but don't trigger transitions, and the
+          step-hold phase is skipped. Designed to be short (e.g. 5–10
+          cycles × 15 min = 75–150 min total) so it can be triggered
+          opportunistically without disrupting comfort for long.
+        """
+        if mode not in ("tau_slow", "tau_hp"):
+            raise ValueError(f"mode must be 'tau_slow' or 'tau_hp', got {mode!r}")
+        if mode == "tau_hp" and (half_cycle_minutes is None or half_cycle_minutes <= 0):
+            raise ValueError(
+                "mode='tau_hp' requires positive half_cycle_minutes (got "
+                f"{half_cycle_minutes!r})"
+            )
         self._baseline_c = baseline_setpoint_c
         self._amplitude_c = amplitude_c
         self._comfort_min_c = comfort_min_c
         self._comfort_max_c = comfort_max_c
         self._n_cycles = n_cycles
         self._response_lag = response_lag
+        self._mode = mode
+        self._half_cycle_minutes = half_cycle_minutes
 
         self._active = True
         self._phase = "relay_high"
@@ -268,6 +303,43 @@ class PlantTestProvider:
             self._current_trough = min(self._current_trough, current_c)
             setpoint = self._baseline_c - self._amplitude_c
 
+        # ── tau_hp mode: fixed-duration step responses ─────────────────
+        # No midpoint-crossing dependency, no step-hold phase. Each half-
+        # cycle runs exactly ``_half_cycle_minutes``; on transition, swap
+        # to the opposite relay; after ``n_cycles`` full cycles, complete
+        # directly (no step-hold). Peak/trough recording still happens
+        # above so post-test diagnostics can compare swing against
+        # synthetic plant_test results, but they're not load-bearing for
+        # τ_hp identification (which the grey-box sim-error PEM extracts
+        # from the per-tick (sp, T_a) trajectory directly).
+        if self._mode == "tau_hp":
+            assert self._half_cycle_minutes is not None  # set in start()
+            if phase_elapsed >= self._half_cycle_minutes:
+                self._crossing_times.append(now_mono)  # diagnostic only
+                self._half_cycle_count += 1
+                if self._phase == "relay_high":
+                    self._peak_temps.append(self._current_peak)
+                    self._phase = "relay_low"
+                    self._phase_start_time = now_mono
+                    self._current_trough = current_c
+                    setpoint = self._baseline_c - self._amplitude_c
+                else:
+                    self._trough_temps.append(self._current_trough)
+                    self._cycle_count += 1
+                    if self._cycle_count >= self._n_cycles:
+                        _LOGGER.info(
+                            "Plant test (τ_hp): %d cycles complete, "
+                            "skipping step-hold per mode",
+                            self._cycle_count,
+                        )
+                        return self._complete()
+                    self._phase = "relay_high"
+                    self._phase_start_time = now_mono
+                    self._current_peak = current_c
+                    setpoint = self._baseline_c + self._amplitude_c
+            return PlantTestCommand(setpoint_c=setpoint, phase=self._phase)
+
+        # ── tau_slow mode (legacy Åström-Hägglund) ──────────────────────
         # Phase timeout
         if phase_elapsed > _MAX_PHASE_DURATION_MIN:
             _LOGGER.info(
