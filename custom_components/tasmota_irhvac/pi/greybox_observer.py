@@ -201,14 +201,15 @@ MIN_HP_VARIANCE = 0.01
 #     for Electrical Load Forecasting"): closest published analog, first-
 #     order lag on residential HP (ducted, lag on electrical current).
 #
-# The mini-split ductless regime specifically is lit-thin — Tang & NIST are
-# ducted. Mini-split has shorter τ_hp than ducted (no duct mass, no plenum),
-# so the prior is biased low + wide:
-#   μ = 3 min — typical inverter mini-split ramp; manufacturer engineering
-#                data shows compressor 10→90% in 60–180s + ~1 min of
-#                coil-air mixing to room.
-#   σ = 4 min — wide because mini-split-specific lit is sparse; lets data
-#                update vigorously when transients are present.
+# Calibrated against Vallianos 2023 published dataset of 59,764 calibrated
+# North-American home thermal models from ecobee Donate-Your-Data smart
+# thermostats (https://github.com/HarryVallianos/North-American-House-Thermal-Models,
+# DOI 10.1016/j.enbuild.2023.113811). On the n=29,530 good-fit + 5th-order
+# subset, the population heater-lag τ_h has:
+#   median 7.4 min, P10-P90 [5.3, 9.8] min — tight distribution.
+# Earlier μ=3 min was below population P10. Bumped to μ=7.0 min, σ=2.5 min
+# (P10-P90 of N(7, 2.5²) ≈ [3.8, 10.2] — covers ~95% of population while
+# leaving room for mini-split-faster outliers below population P10).
 #
 # Bounds (1, 30) min — below 1 min the static-gain model is fine; above
 # 30 min would imply a hydronic-like emission system not present here.
@@ -219,12 +220,12 @@ MIN_HP_VARIANCE = 0.01
 # **Expect τ_hp to rail under passive ID** — that is the lit-expected
 # outcome and load-bearing evidence for the #138 active probe being
 # necessary, NOT a Stage 1 failure. The mode-aware prior anchors τ_hp at
-# the mini-split-typical value until #138 lands.
+# the population-typical value until #138 lands.
 # See [[project-greybox-stage1-validation-probes]] for what tells us this
 # is working vs failing.
 TAU_HP_BOUNDS: tuple[float, float] = (1.0, 30.0)  # min
-TAU_HP_PRIOR_MEAN: float = 3.0
-TAU_HP_PRIOR_SIGMA: float = 4.0
+TAU_HP_PRIOR_MEAN: float = 7.0
+TAU_HP_PRIOR_SIGMA: float = 2.5
 
 
 # Lit-typical prior lookup. Used when ``PriorState`` has no promoted
