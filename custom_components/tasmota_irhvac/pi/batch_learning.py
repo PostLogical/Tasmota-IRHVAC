@@ -1197,18 +1197,23 @@ class DiversityAwareBuffer:
             self.recompute_info_matrix()
         return removed
 
-    def exclude_time_range(self, start: float, end: float) -> int:
-        """Remove observations within a monotonic timestamp range.
+    def exclude_time_range(self, start_wall: float, end_wall: float) -> int:
+        """Remove observations with ``start_wall <= wall_time <= end_wall``.
 
         Used by anomaly detection to purge contaminated observations.
         Same pattern as filter_inactive(): filter + recompute info matrix.
+
+        Bounds are UTC-epoch wall_time (not OS monotonic). The caller
+        chain (AnomalyEvent → repair payload → this) must thread wall_time
+        consistently so the filter survives host reboots — see
+        [[project-chronology-bug-2026-06-06]].
 
         Returns number of observations removed.
         """
         before = len(self._buffer)
         self._buffer = [
             o for o in self._buffer
-            if o.timestamp < start or o.timestamp > end
+            if o.wall_time < start_wall or o.wall_time > end_wall
         ]
         removed = before - len(self._buffer)
         if removed:
@@ -1217,20 +1222,21 @@ class DiversityAwareBuffer:
             self.recompute_info_matrix()
         return removed
 
-    def _apply_time_window_expiry(self, reference_timestamp: float) -> int:
+    def _apply_time_window_expiry(self, reference_wall_time: float) -> int:
         """If the policy implements ``expired_indices`` (e.g. TimeWindowPolicy),
         prune observations older than the time-window cutoff and rebuild the
         info matrix. Returns the count removed.
 
         Called from ``add()`` after admission so the just-admitted obs sets
-        the new cutoff. Cost is O(m) for the scan plus O(m·n²) for the
-        rebuild — only paid when something actually expired, which at
-        sensor cadence ≪ time-window is most adds → near-zero amortized.
+        the new cutoff. ``reference_wall_time`` is UTC-epoch wall_time
+        (survives host reboots). Cost is O(m) for the scan plus O(m·n²)
+        for the rebuild — only paid when something actually expired, which
+        at sensor cadence ≪ time-window is most adds → near-zero amortized.
         """
         expired_fn = getattr(self._policy, "expired_indices", None)
         if expired_fn is None:
             return 0
-        indices = expired_fn(self._buffer, reference_timestamp)
+        indices = expired_fn(self._buffer, reference_wall_time)
         if not indices:
             return 0
         # indices is sorted descending → safe to del-in-place.
@@ -1277,7 +1283,7 @@ class DiversityAwareBuffer:
             self._sherman_morrison_update(x)
             # Time-window policies prune older-than-window after admission.
             # No-op for policies without expired_indices.
-            self._apply_time_window_expiry(obs.timestamp)
+            self._apply_time_window_expiry(obs.wall_time)
             return BufferAddResult(
                 admitted=True,
                 candidate_score=cand_score,
@@ -1323,7 +1329,7 @@ class DiversityAwareBuffer:
                     if self._feature_vectors_np is not None:
                         self._feature_vectors_np[decision.evictee_index] = x
                     self._sherman_morrison_update(x)
-                    self._apply_time_window_expiry(obs.timestamp)
+                    self._apply_time_window_expiry(obs.wall_time)
                     return BufferAddResult(
                         admitted=True,
                         candidate_score=decision.candidate_score,
@@ -1360,7 +1366,7 @@ class DiversityAwareBuffer:
             if self._feature_vectors_np is not None:
                 self._feature_vectors_np[evictee.index] = x
             self._sherman_morrison_update(x)
-            self._apply_time_window_expiry(obs.timestamp)
+            self._apply_time_window_expiry(obs.wall_time)
             return BufferAddResult(
                 admitted=True,
                 candidate_score=cand_score,

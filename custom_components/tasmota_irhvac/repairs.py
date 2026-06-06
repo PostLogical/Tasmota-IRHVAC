@@ -216,8 +216,11 @@ class AnomalousObservationRepairFlow(RepairsFlow):
         """Initialize with issue data."""
         super().__init__()
         self._entry_id: str = data.get("entry_id", "")
-        self._start_mono: float = float(data.get("start_mono", 0.0))
-        self._end_mono: float = float(data.get("end_mono", 0.0))
+        # UTC epoch seconds; survives host reboots (was start_mono / end_mono,
+        # which silently broke if the user delayed action past a restart;
+        # see [[project-chronology-bug-2026-06-06]]).
+        self._start_wall: float = float(data.get("start_wall", 0.0))
+        self._end_wall: float = float(data.get("end_wall", 0.0))
         self._time_range: str = data.get("time_range", "")
         self._direction: str = data.get("direction", "")
         self._mean_residual: str = data.get("mean_residual", "")
@@ -240,7 +243,7 @@ class AnomalousObservationRepairFlow(RepairsFlow):
                     pi = climate._pi
                     if hasattr(pi, "exclude_observations_by_time"):
                         removed = pi.exclude_observations_by_time(
-                            self._start_mono, self._end_mono,
+                            self._start_wall, self._end_wall,
                         )
                         _LOGGER.info(
                             "Repair flow: excluded %d observations for %s",

@@ -2032,13 +2032,20 @@ class PIController:
 
     @property
     def buffer_oldest_age_hours(self) -> float | None:
-        """Age of the oldest observation in hours, or None if buffer is empty."""
+        """Age of the oldest observation in hours, or None if buffer is empty.
+
+        Uses ``Observation.wall_time`` (UTC epoch) and the wall-clock
+        ``utcnow`` provider. Using OS-monotonic ``self._monotonic()`` /
+        ``o.timestamp`` would under-report age across host reboots — the
+        oldest obs's mono is from a prior boot, while ``now_mono`` is from
+        the current boot, so ``now - oldest`` becomes negative or trivial.
+        """
         obs = self._active_buffer.get_all()
         if not obs:
             return None
-        now = self._monotonic()
-        oldest = min(o.timestamp for o in obs)
-        return round((now - oldest) / 3600, 1)
+        now_wall = self._utcnow_fn().timestamp()
+        oldest_wall = min(o.wall_time for o in obs)
+        return round((now_wall - oldest_wall) / 3600, 1)
 
     @property
     def buffer_leverage_max(self) -> float | None:
@@ -3079,23 +3086,30 @@ class PIController:
             self._cool_seeds[i] = round(cool_beta[i], 4)
             self._rls_cool.beta_seed[i] = round(cool_beta[i], 4)
 
-    def exclude_observations_by_time(self, start: float, end: float) -> int:
-        """Exclude observations from both buffers by monotonic timestamp range.
+    def exclude_observations_by_time(
+        self, start_wall: float, end_wall: float,
+    ) -> int:
+        """Exclude observations from both buffers by wall-time range.
 
-        Called by the anomaly repair flow when the user chooses to exclude
-        contaminated observations. Removes from both heat and cool buffers
-        since the anomaly affects the zone regardless of mode.
+        ``start_wall``/``end_wall`` are UTC epoch seconds. Called by the
+        anomaly repair flow when the user chooses to exclude contaminated
+        observations. Removes from both heat and cool buffers since the
+        anomaly affects the zone regardless of mode.
 
         Returns total number of observations removed.
         """
         removed = 0
-        removed += self._observation_buffer_heat.exclude_time_range(start, end)
-        removed += self._observation_buffer_cool.exclude_time_range(start, end)
+        removed += self._observation_buffer_heat.exclude_time_range(
+            start_wall, end_wall,
+        )
+        removed += self._observation_buffer_cool.exclude_time_range(
+            start_wall, end_wall,
+        )
         if removed:
             self._exclusion_count += 1
             _LOGGER.info(
-                "Excluded %d observations in time range [%.0f, %.0f]",
-                removed, start, end,
+                "Excluded %d observations in wall-time range [%.0f, %.0f]",
+                removed, start_wall, end_wall,
             )
         return removed
 
@@ -3646,8 +3660,12 @@ class PIController:
                 {
                     "repair_type": "anomalous_observation",
                     "entry_id": entry_id,
-                    "start_mono": event.start_mono,
-                    "end_mono": event.end_mono,
+                    # UTC epoch seconds — survives host reboots.
+                    # Previously stored start_mono/end_mono (OS monotonic),
+                    # which silently broke if the user delayed action past
+                    # a restart; see [[project-chronology-bug-2026-06-06]].
+                    "start_wall": event.start_time.timestamp(),
+                    "end_wall":   event.end_time.timestamp(),
                     "time_range": time_range,
                     "direction": direction,
                     "mean_residual": f"{event.mean_residual:+.2f}",
@@ -4385,9 +4403,10 @@ class PIController:
             lev_max = round(max(scores), 6) if scores else None
             oldest_age: float | None = None
             if obs:
-                now = self._monotonic()
-                oldest = min(o.timestamp for o in obs)
-                oldest_age = round((now - oldest) / 3600, 1)
+                # wall_time, not mono — see buffer_oldest_age_hours comment.
+                now_wall = self._utcnow_fn().timestamp()
+                oldest_wall = min(o.wall_time for o in obs)
+                oldest_age = round((now_wall - oldest_wall) / 3600, 1)
             return ObservationBufferSnapshot(
                 total=len(obs),
                 eligible=n_eligible,

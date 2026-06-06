@@ -566,8 +566,8 @@ class TestAnomalousObservationRepairFlow:
         """Init step shows form with exclude/dismiss options."""
         flow = AnomalousObservationRepairFlow({
             "entry_id": "test123",
-            "start_mono": 1000.0,
-            "end_mono": 2000.0,
+            "start_wall": 1713650000.0,
+            "end_wall": 1713650600.0,
             "time_range": "14:00 — 14:30",
             "direction": "unexpected heat loss",
             "mean_residual": "-0.80",
@@ -605,8 +605,9 @@ class TestAnomalousObservationRepairFlow:
 
         flow = AnomalousObservationRepairFlow({
             "entry_id": entry.entry_id,
-            "start_mono": 1300.0,
-            "end_mono": 1600.0,
+            # Wall-time epoch range matching obs wall_time 1713650180..1713650360
+            "start_wall": 1713650180.0,
+            "end_wall": 1713650360.0,
         })
         flow.hass = hass
 
@@ -641,8 +642,8 @@ class TestAnomalousObservationRepairFlow:
 
         flow = AnomalousObservationRepairFlow({
             "entry_id": entry.entry_id,
-            "start_mono": 1000.0,
-            "end_mono": 2000.0,
+            "start_wall": 1713650000.0,
+            "end_wall": 1713650600.0,
         })
         flow.hass = hass
 

@@ -507,14 +507,14 @@ class TestBufferExclusion:
             ))
         assert len(buf) == 20
 
-        # Exclude observations 5-14 (timestamps 1300-1840)
-        removed = buf.exclude_time_range(1300.0, 1840.0)
+        # Exclude observations 5-14 (wall_time 1713650300..1713650840)
+        removed = buf.exclude_time_range(1713650300.0, 1713650840.0)
         assert removed == 10
         assert len(buf) == 10
 
-        # Verify remaining timestamps are outside the range
+        # Verify remaining wall_times are outside the range
         for o in buf._buffer:
-            assert o.timestamp < 1300.0 or o.timestamp > 1840.0
+            assert o.wall_time < 1713650300.0 or o.wall_time > 1713650840.0
 
     def test_exclude_no_match(self):
         """No-op when range doesn't match any observations."""
@@ -535,7 +535,8 @@ class TestBufferExclusion:
                 clamped=False,
             ))
 
-        removed = buf.exclude_time_range(5000.0, 6000.0)
+        # Range outside the wall_time band of any obs.
+        removed = buf.exclude_time_range(1.0, 2.0)
         assert removed == 0
         assert len(buf) == 10
 
@@ -558,7 +559,7 @@ class TestBufferExclusion:
                 clamped=False,
             ))
 
-        removed = buf.exclude_time_range(0.0, 99999.0)
+        removed = buf.exclude_time_range(0.0, 2_000_000_000.0)
         assert removed == 5
         assert len(buf) == 0
 
@@ -588,11 +589,58 @@ class TestBufferExclusion:
         # Record info matrix state before
         info_before = [row[:] for row in buf._info_inv]
 
-        buf.exclude_time_range(1300.0, 1600.0)
+        # Wall-time range covering obs indices 5-9.
+        buf.exclude_time_range(1713650300.0, 1713650600.0)
 
         # Info matrix should have changed
         info_after = buf._info_inv
         assert info_before != info_after
+
+
+class TestBufferExclusionCrossReboot:
+    """Cross-reboot regression for exclude_time_range — see
+    [[project-chronology-bug-2026-06-06]] / future_work #148.
+
+    Pre-fix: filter compared o.timestamp (OS mono) against caller-supplied
+    bounds. A repair issue created pre-reboot stored mono bounds; if user
+    delayed action past a host restart, post-reboot mono is from a fresh
+    epoch and the filter behaviour silently went wrong. Fix: filter on
+    o.wall_time and bounds-as-wall.
+    """
+
+    def test_exclude_uses_wall_not_mono_for_cross_reboot_obs(self):
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            DiversityAwareBuffer, Observation,
+        )
+        buf = DiversityAwareBuffer(n_features=2, max_size=50)
+        # Pre-reboot obs: high mono, real walls.
+        for i in range(5):
+            buf.add(Observation(
+                timestamp=1_500_000.0 + i * 60, wall_time=1713650000.0 + i * 60,
+                hp_setpoint=22.0, current_c=21.0, desired_c=21.0,
+                outdoor_temp_c=21.0, room_rate=0.0,
+                raw_readings={}, clamped=False,
+            ))
+        # Post-reboot obs: mono reset to ~0, walls continue forward.
+        for i in range(5):
+            buf.add(Observation(
+                timestamp=10.0 + i * 60, wall_time=1713660000.0 + i * 60,
+                hp_setpoint=22.0, current_c=21.0, desired_c=21.0,
+                outdoor_temp_c=21.0, room_rate=0.0,
+                raw_readings={}, clamped=False,
+            ))
+        assert len(buf) == 10
+        # Wall-time range covering the post-reboot obs.
+        removed = buf.exclude_time_range(1713660000.0, 1713660240.0)
+        assert removed == 5, (
+            "exclude_time_range should remove the 5 post-reboot obs whose "
+            "wall_time is in the range — not be confused by their small mono "
+            "timestamps that look 'older' than the pre-reboot obs."
+        )
+        # Pre-reboot obs (high mono, smaller wall_time than the bound) remain.
+        assert len(buf) == 5
+        for o in buf._buffer:
+            assert o.wall_time < 1713660000.0
 
 
 class TestPIControllerExclusion:
@@ -623,7 +671,8 @@ class TestPIControllerExclusion:
             ))
 
         assert pi._exclusion_count == 0
-        removed = pi.exclude_observations_by_time(1300.0, 1600.0)
+        # Wall-time range covering obs indices 5-9.
+        removed = pi.exclude_observations_by_time(1713650300.0, 1713650600.0)
         assert removed > 0
         assert pi._exclusion_count == 1
 

@@ -7894,3 +7894,50 @@ class TestSupervisorTickBranches:
         with _patch.object(pi._chatter_monitor, "update", return_value=True):
             await pi._pi_tick()
         assert pi._ref_governor.mode == "NUDGE"  # engaged → integral delta applied
+
+
+class TestBufferOldestAgeHoursCrossReboot:
+    """Cross-reboot regression for buffer_oldest_age_hours — see
+    [[project-chronology-bug-2026-06-06]] / future_work #148.
+
+    Pre-fix: `now_mono - min(o.timestamp)` for HA sensor display. After a
+    host reboot, persisted buffers contain obs with high (prior-boot) mono
+    while `now_mono` is small (current boot) — the difference goes negative
+    or the sensor under-reports age. Fix: wall_time + utcnow.
+    """
+
+    def test_oldest_age_uses_wall_not_mono_across_reboot(self):
+        from datetime import datetime, timezone
+        from custom_components.tasmota_irhvac.pi.batch_learning import Observation
+
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+
+        # Pre-reboot obs: high mono, 25h ago in wall time.
+        wall_now = 1713650000.0  # arbitrary epoch
+        wall_25h_ago = wall_now - 25 * 3600
+        pi._observation_buffer_heat.add(Observation(
+            timestamp=1_500_000.0, wall_time=wall_25h_ago,
+            hp_setpoint=22.0, current_c=21.0, desired_c=21.0,
+            outdoor_temp_c=10.0, room_rate=0.0, raw_readings={},
+        ))
+        # Post-reboot obs: mono reset, 1h ago in wall time.
+        pi._observation_buffer_heat.add(Observation(
+            timestamp=60.0, wall_time=wall_now - 3600,
+            hp_setpoint=22.0, current_c=21.0, desired_c=21.0,
+            outdoor_temp_c=10.0, room_rate=0.0, raw_readings={},
+        ))
+
+        # Inject wall-clock now.
+        pi._utcnow_fn = lambda: datetime.fromtimestamp(wall_now, tz=timezone.utc)
+        # Heat is the active buffer by default for FakePIEntity.
+        pi._attr_hvac_mode = entity._attr_hvac_mode  # ensure active path
+        age = pi.buffer_oldest_age_hours
+        assert age is not None
+        # Oldest by wall_time is the pre-reboot obs (25h ago).
+        assert age == 25.0, (
+            f"got age={age} — should be 25.0h (oldest by wall_time). "
+            "Under mono-based logic, post-reboot small mono would dominate "
+            "and the displayed age would be near 0 or negative."
+        )

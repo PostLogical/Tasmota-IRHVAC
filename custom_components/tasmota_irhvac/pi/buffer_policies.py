@@ -302,9 +302,14 @@ class SlidingWindowPolicy:
     """FIFO sliding-window admission — keep the most-recent ``max_size``
     observations, evict the oldest.
 
-    Score (candidate): the candidate's monotonic timestamp; newer = higher.
-    Evictee: the incumbent with the smallest timestamp (oldest).
+    Score (candidate): the candidate's wall_time; newer = higher.
+    Evictee: the incumbent with the smallest wall_time (oldest).
     Admit: always (FIFO never rejects when buffer is full).
+
+    Ordering uses ``Observation.wall_time`` (UTC epoch), NOT ``.timestamp``
+    (OS monotonic, resets on reboot). A buffer that persists through a host
+    reboot would otherwise see post-reboot obs as "oldest" by mono and
+    evict them first. See [[project-chronology-bug-2026-06-06]].
 
     Mirrors the historical ``FIFOBuffer`` ad-hoc subclass in
     ``tests/hvac_bench/scenarios/test_buffer_variants.py`` (now
@@ -349,10 +354,10 @@ class SlidingWindowPolicy:
         if m == 0:
             return EvicteeChoice(index=-1, score=float("inf"))
         oldest_idx = 0
-        oldest_ts = observations[0].timestamp
+        oldest_ts = observations[0].wall_time
         for i in range(1, m):
-            if observations[i].timestamp < oldest_ts:
-                oldest_ts = observations[i].timestamp
+            if observations[i].wall_time < oldest_ts:
+                oldest_ts = observations[i].wall_time
                 oldest_idx = i
         return EvicteeChoice(index=oldest_idx, score=oldest_ts)
 
@@ -362,8 +367,8 @@ class SlidingWindowPolicy:
         evictee_score: float,
     ) -> bool:
         # Always admit when the buffer is full.  The candidate's
-        # implicit "now" timestamp is always > the evictee's stored
-        # timestamp by the time add() is called.
+        # implicit "now" wall_time is always > the evictee's stored
+        # wall_time by the time add() is called.
         return True
 
 
@@ -380,14 +385,16 @@ class TimeWindowPolicy:
     fit's information content depends on time-span relative to the
     dominant time constant τ_slow, not on raw sample count.
 
-    Window cutoff is computed from observation timestamps, NOT wall
-    clock. This handles persistence restore cleanly: the latest stored
-    observation defines "now", and older entries are pruned relative to
-    it. No clock injection at the buffer/policy boundary.
+    Window cutoff is computed from observation wall_time (UTC epoch),
+    NOT host wall clock and NOT OS monotonic. This handles persistence
+    restore cleanly: the latest stored observation defines "now" via
+    its wall_time, and older entries are pruned relative to it. No
+    clock injection at the buffer/policy boundary, and the cutoff
+    survives host reboots.
 
     Pruning behavior: on every admission the buffer calls
     :meth:`expired_indices` with the just-admitted observation's
-    timestamp; the returned indices are removed before the next add().
+    wall_time; the returned indices are removed before the next add().
     Cost is O(m) per scan plus O(m·n²) info-matrix rebuild only when
     something was actually removed (most adds at low cadence don't
     prune anything).
@@ -437,10 +444,10 @@ class TimeWindowPolicy:
         if m == 0:
             return EvicteeChoice(index=-1, score=float("inf"))
         oldest_idx = 0
-        oldest_ts = observations[0].timestamp
+        oldest_ts = observations[0].wall_time
         for i in range(1, m):
-            if observations[i].timestamp < oldest_ts:
-                oldest_ts = observations[i].timestamp
+            if observations[i].wall_time < oldest_ts:
+                oldest_ts = observations[i].wall_time
                 oldest_idx = i
         return EvicteeChoice(index=oldest_idx, score=oldest_ts)
 
@@ -456,18 +463,18 @@ class TimeWindowPolicy:
     def expired_indices(
         self,
         observations: list["Observation"],
-        reference_timestamp: float,
+        reference_wall_time: float,
     ) -> list[int]:
         """Indices (sorted descending) of observations older than the
-        time-window cutoff, where ``reference_timestamp`` is typically
-        the latest admitted observation's timestamp.
+        time-window cutoff, where ``reference_wall_time`` is typically
+        the latest admitted observation's wall_time (UTC epoch).
 
         Descending order lets the caller ``del observations[idx]``
         without shifting subsequent indices.
         """
-        cutoff = reference_timestamp - self.window_seconds
+        cutoff = reference_wall_time - self.window_seconds
         return sorted(
-            (i for i, o in enumerate(observations) if o.timestamp < cutoff),
+            (i for i, o in enumerate(observations) if o.wall_time < cutoff),
             reverse=True,
         )
 

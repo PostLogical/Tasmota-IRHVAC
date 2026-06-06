@@ -33,9 +33,10 @@ TEST_MODEL_INPUTS = [
 ]
 
 
-def _make_obs(t: float, outdoor: float = 5.0, solar: float = 0.0) -> Observation:
+def _make_obs(t: float, outdoor: float = 5.0, solar: float = 0.0,
+              wall: float | None = None) -> Observation:
     return Observation(
-        timestamp=t, wall_time=t,
+        timestamp=t, wall_time=wall if wall is not None else t,
         hp_setpoint=21.0, current_c=20.0, desired_c=20.0,
         outdoor_temp_c=outdoor, room_rate=0.0,
         raw_readings={"sensor.solar": solar},
@@ -703,13 +704,13 @@ class TestTimeWindowPolicyContract:
 
     def test_expired_indices_empty_buffer(self):
         policy = TimeWindowPolicy(window_seconds=60.0)
-        assert policy.expired_indices([], reference_timestamp=100.0) == []
+        assert policy.expired_indices([], reference_wall_time=100.0) == []
 
     def test_expired_indices_all_within_window(self):
         """Reference = 100, window = 60, all obs within [40, 100] kept."""
         policy = TimeWindowPolicy(window_seconds=60.0)
         observations = [_make_obs(t=ts) for ts in (40.0, 50.0, 100.0)]
-        assert policy.expired_indices(observations, reference_timestamp=100.0) == []
+        assert policy.expired_indices(observations, reference_wall_time=100.0) == []
 
     def test_expired_indices_some_older_than_cutoff(self):
         """Reference = 100, window = 60 → cutoff = 40 → obs older than 40 expire."""
@@ -722,7 +723,7 @@ class TestTimeWindowPolicyContract:
             _make_obs(t=100.0),  # kept
         ]
         # Sorted descending so caller can `del observations[idx]` safely.
-        assert policy.expired_indices(observations, reference_timestamp=100.0) == [1, 0]
+        assert policy.expired_indices(observations, reference_wall_time=100.0) == [1, 0]
 
     def test_expired_indices_uses_reference_not_wall_clock(self):
         """Pruning is relative to passed reference, not system time —
@@ -735,6 +736,50 @@ class TestTimeWindowPolicyContract:
         assert policy.expired_indices(old_observations, 1060.0) == []
         # Reference = 1070 → cutoff = 1010 → t=1000 expires (idx 0).
         assert policy.expired_indices(old_observations, 1070.0) == [0]
+
+    def test_expired_indices_correct_across_simulated_reboot(self):
+        """Mono resets at host reboot; pruning must use wall_time so post-
+        reboot obs (small mono) aren't classified as oldest just because
+        their .timestamp is numerically smaller than pre-reboot obs.
+        Cross-reboot regression for [[project-chronology-bug-2026-06-06]].
+        """
+        policy = TimeWindowPolicy(window_seconds=60.0)
+        # Pre-reboot obs: high mono, walls 1000-1020.
+        pre  = _make_obs(t=1_500_000.0, wall=1000.0)
+        mid  = _make_obs(t=1_500_010.0, wall=1010.0)
+        peri = _make_obs(t=1_500_020.0, wall=1020.0)
+        # Post-reboot obs: mono restarts at 0, wall jumps to 1100.
+        post1 = _make_obs(t=10.0, wall=1100.0)
+        post2 = _make_obs(t=20.0, wall=1110.0)
+        observations = [pre, mid, peri, post1, post2]
+        # Reference = latest wall = 1110, window = 60 → cutoff_wall = 1050.
+        # Pre/mid/peri walls 1000-1020 are all < 1050 → expire.
+        # post1/post2 walls 1100/1110 are kept.
+        # Descending order of expired indices: [2, 1, 0].
+        assert policy.expired_indices(observations, 1110.0) == [2, 1, 0]
+
+
+class TestSlidingWindowPolicyCrossReboot:
+    """Cross-reboot regression: FIFO eviction must order by wall_time, not
+    mono, so post-reboot observations (small mono) aren't selected as
+    "oldest" merely because their .timestamp is numerically smaller than
+    pre-reboot observations carried across the persistence boundary."""
+
+    def test_find_evictee_picks_oldest_by_wall_not_mono(self):
+        policy = SlidingWindowPolicy()
+        # Pre-reboot obs: high mono (boot1 ran 17 days).
+        pre = _make_obs(t=1_500_000.0, wall=1000.0)
+        # Post-reboot obs: mono restarts (boot2).
+        post1 = _make_obs(t=10.0, wall=1100.0)
+        post2 = _make_obs(t=20.0, wall=1110.0)
+        observations = [pre, post1, post2]
+        # By wall, "pre" is oldest (idx 0). By mono, "post1" would be (idx 1).
+        choice = policy.find_evictee(observations, [], [], None)
+        assert choice.index == 0, (
+            "Pre-reboot obs (wall=1000) should evict before post-reboot obs "
+            "(wall=1100). Picking post1 would mean we're still ordering by mono."
+        )
+        assert choice.score == 1000.0  # the wall_time, not the mono
 
 
 class TestTimeWindowBufferIntegration:
