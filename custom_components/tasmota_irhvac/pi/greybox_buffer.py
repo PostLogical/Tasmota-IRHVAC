@@ -88,6 +88,13 @@ class GreyboxBuffer:
         self._buffer: list[Observation] = []
         self._max_size = int(max_size)
         self._solar_entity = solar_entity
+        # Memoized serialization for HA's ExtraStoredData persistence path.
+        # Invalidated on any mutation (add/clear/from_list); recomputed
+        # lazily by ``as_list()``. Decouples persistence freshness from
+        # batch completion (future_work #146): every save reflects the
+        # live buffer, but only when contents actually changed since
+        # the last serialization.
+        self._snapshot_cache: list[dict[str, Any]] | None = None
 
     # ── Solar entity (used by ``fit_greybox`` to find the solar input) ──
     @property
@@ -132,6 +139,7 @@ class GreyboxBuffer:
                 self._max_size,
             )
         self._buffer.append(obs)
+        self._snapshot_cache = None
         return BufferAddResult(
             admitted=True,
             candidate_score=None,
@@ -154,6 +162,7 @@ class GreyboxBuffer:
         """Wipe the buffer. Called by the controller after a successful
         batch fit + chain promotion."""
         self._buffer.clear()
+        self._snapshot_cache = None
 
     def __len__(self) -> int:
         return len(self._buffer)
@@ -184,8 +193,16 @@ class GreyboxBuffer:
         """Serialize the buffer's observations as a list of dicts using the
         schema-versioned ``Observation.as_dict`` format. Persisted state
         from this module is fully round-trippable with state persisted by
-        the prior DiversityAwareBuffer-backed implementation."""
-        return [o.as_dict() for o in self._buffer]
+        the prior DiversityAwareBuffer-backed implementation.
+
+        Memoized: the returned list is recomputed only when the buffer
+        has been mutated since the last call. Callers must treat the
+        returned list as immutable (the same reference may be returned
+        on subsequent calls until the next mutation).
+        """
+        if self._snapshot_cache is None:
+            self._snapshot_cache = [o.as_dict() for o in self._buffer]
+        return self._snapshot_cache
 
     @classmethod
     def from_list(

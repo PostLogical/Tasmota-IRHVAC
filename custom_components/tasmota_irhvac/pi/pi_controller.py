@@ -857,11 +857,14 @@ class PIController:
         self._greybox_buffer = GreyboxBuffer(
             solar_entity=find_solar_entity(self._model_inputs),
         )
-        # Cached serializations — refreshed only at batch time (every 12h) to
-        # avoid serializing thousands of observations on every state write (60s).
-        self._obs_buffer_heat_cache: list[dict[str, Any]] = []
-        self._obs_buffer_cool_cache: list[dict[str, Any]] = []
-        self._greybox_buffer_cache: list[dict[str, Any]] = []
+        # Persistence reads ``as_list()`` directly off each live buffer at
+        # save time. The buffers themselves memoize the serialization and
+        # invalidate it on mutation, so `get_extra_stored_data` is O(N)
+        # only when the buffer has actually changed since the last save.
+        # The original controller-side cache was refreshed only inside
+        # ``_run_batch_analysis`` after several early-return gates: when
+        # the batch kept early-returning, the cache stayed at boot value
+        # and every HA restart restored stale state (future_work #146).
         self._batch_analysis_timer: CALLBACK_TYPE | None = None
         self._last_batch_result: BatchResult | None = None
         # Per-mode batch WLS standard errors (physical units), captured when a
@@ -1865,11 +1868,6 @@ class PIController:
                         count, _TAU_CONFIRM_COUNT,
                     )
 
-        # Refresh buffer serialization caches (avoids re-serializing thousands
-        # of observations on every 60s state write — only at batch time).
-        self._obs_buffer_heat_cache = self._observation_buffer_heat.as_list()
-        self._obs_buffer_cool_cache = self._observation_buffer_cool.as_list()
-        self._greybox_buffer_cache = self._greybox_buffer.as_list()
 
         # ── Residual time-of-day analysis ──
         beta_for_residuals = result.beta_blended if result.beta_blended else result.beta_batch
@@ -2055,9 +2053,9 @@ class PIController:
             tau_estimate=self._plant_id.tau,  # backward compat
             tau_observations=self._plant_id.observations,  # backward compat
             plant_identifier_state=self._plant_id.as_dict(),
-            observation_buffer_heat=self._obs_buffer_heat_cache,
-            observation_buffer_cool=self._obs_buffer_cool_cache,
-            greybox_buffer=self._greybox_buffer_cache,
+            observation_buffer_heat=self._observation_buffer_heat.as_list(),
+            observation_buffer_cool=self._observation_buffer_cool.as_list(),
+            greybox_buffer=self._greybox_buffer.as_list(),
             greybox_prior_state=self._greybox_prior_state.to_dict(),
             drift_correction_signs=self._drift_correction_signs,
             last_batch_result=(
@@ -2161,7 +2159,6 @@ class PIController:
                 feature_order=self._feature_order,
                 model_inputs=_model_inputs_cfg,
             )
-            self._obs_buffer_heat_cache = data.observation_buffer_heat
         if data.observation_buffer_cool:
             self._observation_buffer_cool = DiversityAwareBuffer.from_list(
                 data.observation_buffer_cool,
@@ -2169,7 +2166,6 @@ class PIController:
                 feature_order=self._feature_order,
                 model_inputs=_model_inputs_cfg,
             )
-            self._obs_buffer_cool_cache = data.observation_buffer_cool
 
         # Restore grey-box observation buffer.
         if data.greybox_buffer:
@@ -2177,7 +2173,6 @@ class PIController:
                 data.greybox_buffer,
                 solar_entity=find_solar_entity(self._model_inputs),
             )
-            self._greybox_buffer_cache = data.greybox_buffer
 
         # Restore grey-box prior chain. Missing → cold-start defaults.
         if data.greybox_prior_state:
@@ -3203,7 +3198,6 @@ class PIController:
         before = len(self._greybox_buffer)
         self._greybox_has_been_good = False
         self._greybox_buffer.clear()
-        self._greybox_buffer_cache = []
         self._last_greybox_result = None
         self._last_greybox_bridge = None
         self._last_greybox_timestamp_iso = None

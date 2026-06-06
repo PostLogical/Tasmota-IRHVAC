@@ -5181,6 +5181,144 @@ class TestHeadCalibrationZoneModel:
         )
 
 
+class TestBufferPersistenceFreeze:
+    """Regression coverage for future_work #146.
+
+    Before the fix, ``get_extra_stored_data()`` serialized buffers from
+    ``_*_cache`` fields refreshed only inside ``_run_batch_analysis``
+    after its early-return gates. When the batch kept early-returning
+    (off-season cool buffer < 20 obs, etc.) the caches stayed at boot
+    values, every HA save persisted a stale snapshot, and every restart
+    rolled live buffers back to that snapshot. Silent multi-day data loss.
+    """
+
+    @staticmethod
+    def _admit_one(pi, *, mode_heat: bool, ts: float = 0.0):
+        """Append a minimal observation to all three live buffers."""
+        from custom_components.tasmota_irhvac.pi.batch_learning import Observation
+        obs = Observation(
+            timestamp=ts,
+            wall_time=ts,
+            hp_setpoint=23.0,
+            current_c=21.0,
+            desired_c=22.0,
+            effective_desired_c=22.0,
+            outdoor_temp_c=5.0,
+            room_rate=0.0,
+            raw_readings={"sensor.outdoor_temp": 5.0},
+        )
+        if mode_heat:
+            pi._observation_buffer_heat.add(obs)
+        else:
+            pi._observation_buffer_cool.add(obs)
+        pi._greybox_buffer.add(obs)
+
+    def test_persistence_reflects_live_buffers_without_batch(self):
+        """get_extra_stored_data must snapshot live buffers even when
+        _run_batch_analysis has never completed (regression for #146).
+        """
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+
+        # Admit observations but never let batch refresh caches.
+        for i in range(5):
+            self._admit_one(pi, mode_heat=True, ts=float(i))
+
+        stored = pi.get_extra_stored_data()
+        assert stored is not None
+        # Pre-fix: stored.greybox_buffer == [] (cache stayed at init).
+        # Post-fix: it reflects the 5 admitted observations.
+        assert len(stored.greybox_buffer) == 5, (
+            "greybox snapshot must include obs admitted since last batch"
+        )
+        assert len(stored.observation_buffer_heat) == 5, (
+            "heat WLS snapshot must include obs admitted since last batch"
+        )
+
+    def test_persistence_survives_restart_when_batch_keeps_skipping(self):
+        """Repeated save/restore with no batch completion must preserve
+        accumulated observations across reload cycles.
+        """
+        from custom_components.tasmota_irhvac.pi.pi_stored_data import PIExtraStoredData
+
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+
+        for i in range(7):
+            self._admit_one(pi, mode_heat=True, ts=float(i))
+
+        # Save → round-trip → restore into a fresh controller.
+        stored = pi.get_extra_stored_data()
+        assert stored is not None
+        round_tripped = PIExtraStoredData.from_dict(stored.as_dict())
+        assert round_tripped is not None
+
+        entity2 = FakePIEntity(config)
+        pi2 = entity2._pi
+        pi2.restore_extra_stored_data(round_tripped)
+
+        assert len(pi2._greybox_buffer.get_all()) == 7
+        assert len(pi2._observation_buffer_heat.get_all()) == 7
+
+    def test_off_season_greybox_persists_despite_empty_cool_buffer(self):
+        """Mode-agnostic greybox observations must persist even when the
+        mode-specific WLS buffer is too small to trigger batch completion
+        (the exact production scenario in #146).
+        """
+        from homeassistant.components.climate.const import HVACMode
+
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        # Production scenario: zone is cooling (or off), heat WLS buffer
+        # empty, cool WLS buffer below 20-obs gate, greybox accumulating.
+        entity._attr_hvac_mode = HVACMode.COOL
+        # Drive greybox-only admissions (mode-agnostic; passive tick path).
+        from custom_components.tasmota_irhvac.pi.batch_learning import Observation
+        for i in range(15):
+            pi._greybox_buffer.add(Observation(
+                timestamp=float(i),
+                wall_time=float(i),
+                hp_setpoint=None,  # HP off
+                current_c=21.0,
+                desired_c=22.0,
+                outdoor_temp_c=5.0,
+                room_rate=0.0,
+            ))
+
+        # Batch fires but bails at <20 gate; cache must not be the source
+        # of truth for persistence.
+        pi._run_batch_analysis()
+
+        stored = pi.get_extra_stored_data()
+        assert stored is not None
+        assert len(stored.greybox_buffer) == 15, (
+            "greybox snapshot must reflect all 15 admitted observations "
+            "even though batch early-returned"
+        )
+
+    def test_will_remove_persists_live_state(self):
+        """Clean shutdown via async_will_remove_from_hass must leave
+        persisted state consistent with the live buffers, even if no
+        batch ran between last admission and shutdown.
+        """
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+
+        for i in range(3):
+            self._admit_one(pi, mode_heat=True, ts=float(i))
+
+        pi.async_will_remove_from_hass()
+
+        stored = pi.get_extra_stored_data()
+        assert stored is not None
+        assert len(stored.greybox_buffer) == 3
+        assert len(stored.observation_buffer_heat) == 3
+
+
 class TestRegimeProbeIntegration:
     """Tests for regime probe wired into _pi_tick_inner.
 

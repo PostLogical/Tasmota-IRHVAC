@@ -1109,6 +1109,13 @@ class DiversityAwareBuffer:
         ]
         # Counter for incremental updates since last full recomputation.
         self._updates_since_recompute: int = 0
+        # Memoized serialization for HA's ExtraStoredData persistence path.
+        # Invalidated on any mutation of ``_buffer`` (add/clear/filter/
+        # exclude/expiry); recomputed lazily by ``as_list()``. Decouples
+        # persistence freshness from batch completion (future_work #146):
+        # every save reflects the live buffer, but only when contents
+        # actually changed since the last serialization.
+        self._snapshot_cache: list[dict[str, Any]] | None = None
 
     @property
     def n_features(self) -> int:
@@ -1117,6 +1124,7 @@ class DiversityAwareBuffer:
     def clear(self) -> None:
         """Remove all observations and reset the information matrix."""
         self._buffer.clear()
+        self._snapshot_cache = None
         self._feature_vectors.clear()
         if self._feature_vectors_np is not None:
             self._feature_vectors_np.fill(0.0)
@@ -1184,6 +1192,7 @@ class DiversityAwareBuffer:
             ]
         removed = before - len(self._buffer)
         if removed:
+            self._snapshot_cache = None
             # recompute_info_matrix rebuilds _feature_vectors from scratch
             self.recompute_info_matrix()
         return removed
@@ -1203,6 +1212,7 @@ class DiversityAwareBuffer:
         ]
         removed = before - len(self._buffer)
         if removed:
+            self._snapshot_cache = None
             # recompute_info_matrix rebuilds _feature_vectors from scratch
             self.recompute_info_matrix()
         return removed
@@ -1246,6 +1256,12 @@ class DiversityAwareBuffer:
         - Buffer full with a simple policy → use ``score_candidate``
           + ``find_evictee`` + ``should_admit`` independently.
         """
+        # Invalidate the persistence cache unconditionally — any path that
+        # admits or evicts mutates ``_buffer``; the policy-rejected paths
+        # leave it untouched, but the extra ``None`` assignment is one
+        # write per call vs the cost of a stale snapshot leaking into a
+        # save. Re-population is lazy via ``as_list()``.
+        self._snapshot_cache = None
         x = self._get_feature_vector(obs)
         policy_name = self._policy.name
 
@@ -1416,7 +1432,15 @@ class DiversityAwareBuffer:
         return len(self._buffer)
 
     def as_list(self) -> list[dict[str, Any]]:
-        return [o.as_dict() for o in self._buffer]
+        """Serialized snapshot for persistence. Memoized; invalidated on
+        any mutation. Callers must treat the returned list as immutable
+        — the same reference may be returned on subsequent calls until
+        the next ``add`` / ``clear`` / ``filter_inactive`` /
+        ``exclude_time_range`` / time-window expiry.
+        """
+        if self._snapshot_cache is None:
+            self._snapshot_cache = [o.as_dict() for o in self._buffer]
+        return self._snapshot_cache
 
     @classmethod
     def from_list(
