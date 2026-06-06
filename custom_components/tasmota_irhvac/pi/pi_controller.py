@@ -145,6 +145,7 @@ from .snapshot import (
     BatchCoeff,
     BatchLearningSnapshot,
     BatchRunPayload,
+    BatchSkippedPayload,
     BoundaryUpdatePayload,
     BufferResetPayload,
     ControllerConfig,
@@ -1293,6 +1294,14 @@ class PIController:
                 "%sBatch WLS: insufficient observations (%d < 20)",
                 self._log_prefix, len(observations),
             )
+            self._emit_event(
+                TickEventKind.BATCH_SKIPPED,
+                BatchSkippedPayload(
+                    reason="insufficient_observations",
+                    buffer_size=len(observations),
+                    mode="heat" if is_heating else "cool",
+                ),
+            )
             return
 
         # Get current physical coefficients before WLS so held features
@@ -1314,6 +1323,14 @@ class PIController:
             _LOGGER.debug(
                 "%sBatch WLS: insufficient eligible observations after filtering",
                 self._log_prefix,
+            )
+            self._emit_event(
+                TickEventKind.BATCH_SKIPPED,
+                BatchSkippedPayload(
+                    reason="no_eligible_after_filtering",
+                    buffer_size=len(observations),
+                    mode="heat" if is_heating else "cool",
+                ),
             )
             return
 

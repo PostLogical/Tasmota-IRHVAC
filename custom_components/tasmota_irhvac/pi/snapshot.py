@@ -962,6 +962,7 @@ class TickEventKind(StrEnum):
     """Typed kinds for `TickEvent.kind`. Stable wire format (string values)."""
 
     BATCH_RUN = "batch_run"
+    BATCH_SKIPPED = "batch_skipped"
     ANOMALY_DETECTED = "anomaly_detected"
     MODE_CHANGE = "mode_change"
     SETPOINT_CHANGE_USER = "setpoint_change_user"
@@ -1006,6 +1007,44 @@ class BatchRunPayload:
             recommend_update=data["recommend_update"],
             max_coeff_change_pct=data["max_coeff_change_pct"],
             n_outliers_excluded=data["n_outliers_excluded"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BatchSkippedPayload:
+    """Emitted when ``_run_batch_analysis`` early-returns before completing.
+
+    Surfaces silent batch skips so a zone whose batch keeps bailing
+    (e.g. off-season buffer below the 20-obs gate, all observations
+    filtered as ineligible) is detectable from the event log without
+    enabling debug logging.
+
+    Fields:
+      reason: ``"insufficient_observations"`` (the ``<20`` gate at the
+          buffer-size check) | ``"no_eligible_after_filtering"`` (WLS
+          returned ``None`` because no observations met the
+          equilibrium/HP-active filter).
+      buffer_size: total observations in the selected WLS buffer at
+          skip time.
+      mode: ``"heat"`` | ``"cool"`` — which buffer the batch was reading.
+    """
+    reason: str
+    buffer_size: int
+    mode: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reason": self.reason,
+            "buffer_size": self.buffer_size,
+            "mode": self.mode,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BatchSkippedPayload:
+        return cls(
+            reason=data["reason"],
+            buffer_size=data["buffer_size"],
+            mode=data["mode"],
         )
 
 
@@ -1387,6 +1426,7 @@ class BufferResetPayload:
 # `_PAYLOAD_BY_KIND` dispatch in `TickEvent.from_dict`.
 TickEventPayload = (
     BatchRunPayload
+    | BatchSkippedPayload
     | AnomalyDetectedPayload
     | ModeChangePayload
     | SetpointChangeUserPayload
@@ -1403,6 +1443,7 @@ TickEventPayload = (
 
 _PAYLOAD_BY_KIND: dict[TickEventKind, type[TickEventPayload]] = {
     TickEventKind.BATCH_RUN: BatchRunPayload,
+    TickEventKind.BATCH_SKIPPED: BatchSkippedPayload,
     TickEventKind.ANOMALY_DETECTED: AnomalyDetectedPayload,
     TickEventKind.MODE_CHANGE: ModeChangePayload,
     TickEventKind.SETPOINT_CHANGE_USER: SetpointChangeUserPayload,

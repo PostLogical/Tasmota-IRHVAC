@@ -15,6 +15,7 @@ from homeassistant.components.climate.const import HVACMode
 from custom_components.tasmota_irhvac.pi.snapshot import (
     AnomalyDetectedPayload,
     BatchRunPayload,
+    BatchSkippedPayload,
     BufferResetPayload,
     ControllerReloadPayload,
     LearningSuppressionChangePayload,
@@ -112,6 +113,77 @@ async def test_batch_run_emits_event(hass, setup_pi_integration):
     assert isinstance(payload, BatchRunPayload)
     assert payload.n_eligible == 80
     assert payload.recommend_update is True
+
+
+@pytest.mark.asyncio
+async def test_batch_skipped_emits_on_insufficient_observations(
+    hass, setup_pi_integration,
+):
+    """Batch early-return at the `<20 obs` gate emits BATCH_SKIPPED."""
+    entry = await setup_pi_integration({"pi_tau_estimate": 60})
+    climate = get_climate_entity(hass, entry)
+    pi = climate._controller
+    climate._attr_hvac_mode = HVACMode.HEAT
+
+    # Buffer starts empty; _run_batch_analysis must bail at the <20 gate.
+    pi._run_batch_analysis()
+    pi.fire_dispatcher()
+
+    events = _events_of_kind(pi.last_tick, TickEventKind.BATCH_SKIPPED)
+    assert events, (
+        "Expected BATCH_SKIPPED event when batch bails at the <20 obs gate"
+    )
+    payload = events[-1].payload
+    assert isinstance(payload, BatchSkippedPayload)
+    assert payload.reason == "insufficient_observations"
+    assert payload.buffer_size == 0
+    assert payload.mode == "heat"
+
+
+@pytest.mark.asyncio
+async def test_batch_skipped_emits_on_no_eligible_after_filter(
+    hass, setup_pi_integration,
+):
+    """Batch early-return at the WLS `result is None` gate emits BATCH_SKIPPED.
+
+    Populates the heat buffer with 20 clamped observations — they clear the
+    size gate but every one fails the eligibility filter, so WLS returns
+    None and the second early-return path fires.
+    """
+    from custom_components.tasmota_irhvac.pi.batch_learning import Observation
+
+    entry = await setup_pi_integration({"pi_tau_estimate": 60})
+    climate = get_climate_entity(hass, entry)
+    pi = climate._controller
+    climate._attr_hvac_mode = HVACMode.HEAT
+
+    for i in range(20):
+        pi._observation_buffer_heat.add(Observation(
+            timestamp=float(i * 60),
+            wall_time=float(i * 60),
+            hp_setpoint=23.0,
+            current_c=21.0,
+            desired_c=22.0,
+            effective_desired_c=22.0,
+            outdoor_temp_c=5.0,
+            room_rate=0.0,
+            raw_readings={"sensor.outdoor_temp": 5.0},
+            clamped=True,
+            clamped_reason="no_output",
+        ))
+
+    pi._run_batch_analysis()
+    pi.fire_dispatcher()
+
+    events = _events_of_kind(pi.last_tick, TickEventKind.BATCH_SKIPPED)
+    assert events, (
+        "Expected BATCH_SKIPPED event when WLS returns None post-filter"
+    )
+    payload = events[-1].payload
+    assert isinstance(payload, BatchSkippedPayload)
+    assert payload.reason == "no_eligible_after_filtering"
+    assert payload.buffer_size == 20
+    assert payload.mode == "heat"
 
 
 @pytest.mark.asyncio
