@@ -1267,6 +1267,17 @@ class PIController:
 
         self._batch_cycle_count += 1
         e = self._entity
+        # Convention: ``is_heating`` definitions in this file split by purpose.
+        # Paths that affect what the controller *does* (write to a buffer, run
+        # PI control, pick which RLS model the FF predictor reads at admit time)
+        # use the *narrow* check ``== HVACMode.HEAT`` and rely on upstream
+        # gates to bail in ambiguous modes (HEAT_COOL / AUTO / None). Paths
+        # that affect what the controller *reports* (diagnostic attributes,
+        # health-check display, Repairs payloads) use the *broad* check
+        # ``in (HEAT, HEAT_COOL, None)`` so ambiguous modes default to the
+        # heat-side model — a UX choice for cold-climate-dominant users.
+        # See the equivalent comment block on the diagnostic-attribute side
+        # at ``_extra_pi_state_attributes`` for the other half.
         is_heating = e._attr_hvac_mode == HVACMode.HEAT
         rls = self._rls_heat if is_heating else self._rls_cool
         buffer = self._observation_buffer_heat if is_heating else self._observation_buffer_cool
@@ -3736,7 +3747,12 @@ class PIController:
                 "alert_count": 0,
             }
 
-        # Active model coefficients for the diagnostic attributes
+        # Active model coefficients for the diagnostic attributes.
+        # This is a *reports* path — see the does/reports convention in
+        # ``_run_batch_analysis``. The broad ``in (HEAT, HEAT_COOL, None)``
+        # check defaults ambiguous modes to the heat-side model so a fresh
+        # boot or HEAT_COOL setup shows something sensible in HA's
+        # diagnostic UI, rather than silently flipping to the cool model.
         e = self._entity
         is_heating = e._attr_hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL, None)
         rls = self._rls_heat if is_heating else self._rls_cool
