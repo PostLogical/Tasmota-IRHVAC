@@ -653,7 +653,7 @@ class TestQhpDynamics:
     def test_tau_hp_zero_matches_legacy_byte_identical(self):
         """tau_hp_minutes=0 (default) must reproduce the legacy behavior
         exactly. Same simulation with the same seed → same room temp."""
-        base = PROFILES_2R2C["standard_residential_fujitsu"]
+        base = PROFILES_2R2C["lit_typical_fujitsu"]
         m_legacy = ThermalModel2R2C(
             profile=base, initial_temp=18.0, outdoor_temp=-5.0,
             sensor_noise_sigma=0.0, tau_hp_minutes=0.0,
@@ -671,7 +671,7 @@ class TestQhpDynamics:
         """With Q_hp lag, an HP-off → HP-on transition produces visibly
         delayed room warming vs the instant-gain version. Demonstrates that
         the lag mechanism is wired through and affecting room temperature."""
-        base = PROFILES_2R2C["standard_residential_fujitsu"]
+        base = PROFILES_2R2C["lit_typical_fujitsu"]
         # Start at outdoor temp (HP off, decayed). Sharp HP-on at tick 0.
         m_instant = ThermalModel2R2C(
             profile=base, initial_temp=15.0, outdoor_temp=-5.0,
@@ -696,7 +696,7 @@ class TestQhpDynamics:
         """When HP turns off (room hits setpoint), Q_hp snaps to 0 — no
         residual delivery. Matches production's (B) snap policy and the
         Fujitsu mini-split physics (closed vanes + stopped blower)."""
-        base = PROFILES_2R2C["standard_residential_fujitsu"]
+        base = PROFILES_2R2C["lit_typical_fujitsu"]
         m = ThermalModel2R2C(
             profile=base, initial_temp=21.0, outdoor_temp=0.0,
             sensor_noise_sigma=0.0, tau_hp_minutes=5.0,
@@ -718,7 +718,7 @@ class TestQhpDynamics:
 
         Different transient behavior, same steady-state — a sanity check
         that the lag model isn't introducing a steady-state bias."""
-        base = PROFILES_2R2C["standard_residential_fujitsu"]
+        base = PROFILES_2R2C["lit_typical_fujitsu"]
         m_instant = ThermalModel2R2C(
             profile=base, initial_temp=18.0, outdoor_temp=-5.0,
             sensor_noise_sigma=0.0, tau_hp_minutes=0.0,
@@ -743,7 +743,7 @@ class TestQhpDynamics:
         This means the first HP-on interval ramps from 0 toward the target,
         producing the off→on transient signal that's load-bearing for
         τ_hp identification."""
-        base = PROFILES_2R2C["standard_residential_fujitsu"]
+        base = PROFILES_2R2C["lit_typical_fujitsu"]
         m = ThermalModel2R2C(
             profile=base, initial_temp=20.0, outdoor_temp=0.0,
             tau_hp_minutes=5.0,

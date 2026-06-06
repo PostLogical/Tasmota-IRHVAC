@@ -57,7 +57,7 @@ def _probe_config(*, n_days: int) -> FullStackConfig:
     """
     return FullStackConfig(
         n_days=n_days,
-        profile_name="standard_residential_fujitsu",
+        profile_name="lit_typical_fujitsu",
         outdoor_base_c=5.0,
         outdoor_diurnal_c=3.0,
         desired_c=20.5,

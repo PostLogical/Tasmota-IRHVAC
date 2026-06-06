@@ -51,7 +51,7 @@ def _generate_from_bench(
     n_days: float,
     tick_minutes: float = 3.0,
     bench_tau_hp_minutes: float = 5.0,
-    bench_profile_name: str = "standard_residential_fujitsu",
+    bench_profile_name: str = "lit_typical_fujitsu",
     mean_outdoor_c: float = -3.0,
     sp_swing_amplitude_c: float = 1.5,
     sp_swing_period_minutes: float = 360.0,

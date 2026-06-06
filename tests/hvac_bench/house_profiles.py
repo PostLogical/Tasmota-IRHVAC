@@ -449,28 +449,61 @@ PROFILES_2R2C["bunkroom_fujitsu"] = HouseProfile2R2C(
     hp_capacity=FUJITSU_AOU36RLXFZH_CAPACITY,
 )
 
-# Lit-grounded reference Fujitsu profile — use this when the deployed-zone
-# Fujitsu profiles (living_room_fujitsu / bunkroom_fujitsu) aren't suitable
-# as ground truth. The living_room envelope params are calibrated on 48h of
-# bad data per feedback_living_room_calibration_suspect; the bunkroom
-# envelope is also uncertain. This profile combines the lit-grounded
-# standard_residential_2r2c envelope (Bacher-Madsen 2011 §5 centre values)
-# with the AOU24RLXFWH manufacturer capacity curve — both ends of the
-# combination are independently defensible.
+# ``standard_residential_fujitsu`` follows the same suffix convention as
+# ``living_room_capacity`` / ``living_room_fujitsu``: same envelope as the
+# parent (``standard_residential``), different HP profile (AOU24RLXFWH
+# cold-climate hyper-heat). ``hp_gain`` upsized from the parent's 0.025
+# (flat-capacity legacy) to 0.04 so the Fujitsu unit is properly sized for
+# the modern-home envelope — g·τ = 4 holds 22°C indoor down to ~−5°C
+# outdoor at sp_max=30°C, matching the parent's "HP sized for −5°C design"
+# intent and giving realistic cold-climate operation in the bench's
+# −17→+13°C weather (PI cycles thermostatically most of the time;
+# saturates in deep cold snaps).
 PROFILES_2R2C["standard_residential_fujitsu"] = HouseProfile2R2C(
-    name="Standard Residential (lit-archetype) with AOU24RLXFWH capacity",
+    name="Standard Residential with AOU24RLXFWH capacity",
+    tau_env=100,         # inherit from PROFILES["standard_residential"]
+    tau_couple=80,       # inherit
+    mass_ratio=8,        # inherit
+    hp_gain=0.04,        # properly-sized Fujitsu hyper-heat for this envelope (g·τ=4)
+    description="Standard Residential envelope (τ_env=100/τ_couple=80/"
+                "mr=8 — same as PROFILES['standard_residential']) paired "
+                "with AOU24RLXFWH cold-climate hyper-heat capacity. "
+                "hp_gain=0.04 sizes the Fujitsu unit properly for this "
+                "envelope — holds 22°C indoor at −5°C outdoor design "
+                "point with sp_max=30°C and Fujitsu capacity derating, "
+                "saturating only in deep cold (<−10°C). Use this as the "
+                "ground-truth Fujitsu profile when you want realistic "
+                "thermostatic-cycling operation in cold weather. The old "
+                "lit-archetype envelope variant lives at "
+                "``lit_typical_fujitsu``.",
+    hp_capacity=FUJITSU_HYPERHEAT_CAPACITY,
+)
+
+# ``lit_typical_fujitsu`` — Bacher-Madsen 2011 §5 lit-typical residential
+# centres (leakier envelope, faster surface coupling), paired with a
+# larger AOU36-class Fujitsu unit properly sized for that envelope. Use
+# this when the test wants the lit-canonical "older / less-insulated
+# residential" envelope rather than the modern-construction
+# ``standard_residential`` envelope. hp_gain=0.10 (vs the prior 0.06)
+# ensures the HP can realistically handle the bench's −17→+13°C weather
+# at 22°C comfort target.
+PROFILES_2R2C["lit_typical_fujitsu"] = HouseProfile2R2C(
+    name="Lit-typical (Bacher-Madsen) residential with Fujitsu hyper-heat",
     tau_env=50,
     tau_couple=60,
     mass_ratio=7,
-    hp_gain=0.06,
-    description="Reference Fujitsu mini-split profile for greybox τ_hp and "
-                "capacity-profile validation. Envelope (τ_env=50/τ_couple=60/"
-                "mr=7/g=0.06) inherits standard_residential_2r2c's lit-grounded "
-                "Bacher-Madsen 2011 §5 centre values. Capacity curve is the "
-                "AOU24RLXFWH cold-climate hyper-heat data (D&T-manual extraction "
-                "2026-05-17). Prefer this over living_room_fujitsu / "
-                "bunkroom_fujitsu when the test needs ground-truth envelope "
-                "(per feedback_living_room_calibration_suspect, the deployed-"
-                "zone envelope params were calibrated on 48h of bad data).",
+    hp_gain=0.10,        # AOU36-class, properly sized for leaky envelope (g·τ=5)
+    description="Bacher-Madsen 2011 §5 lit-typical centres: τ_env=50 "
+                "(typical residential, leakier than the modern "
+                "standard_residential 100), τ_couple=60 (B-M TiTm 30–90 "
+                "middle), mass_ratio=7 (B-M residential 5–10 centre). "
+                "hp_gain=0.10 sizes an AOU36-class Fujitsu multi-split "
+                "for the leaky envelope: g·τ=5, holds 22°C indoor at "
+                "−5°C outdoor with sp_max=30°C and Fujitsu capacity "
+                "derating. Replaces the earlier "
+                "``standard_residential_fujitsu`` entry that had this "
+                "envelope but with undersized hp_gain=0.06 — keep this "
+                "name for tau_hp and capacity-profile bench tests that "
+                "need a leaky-envelope ground truth.",
     hp_capacity=FUJITSU_HYPERHEAT_CAPACITY,
 )
