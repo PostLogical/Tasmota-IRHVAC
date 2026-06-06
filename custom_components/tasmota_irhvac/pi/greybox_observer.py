@@ -685,7 +685,12 @@ def fit_greybox(
     # PEM residual loop (dt = ts[i] - ts[i-1]) all require chronological
     # ordering — without this sort, eviction produces catastrophic param
     # collapse to bounds. project_buffer_fill_collapse_bug.md (#139).
-    eligible.sort(key=lambda o: o.timestamp)
+    # Sort by wall_time, NOT Observation.timestamp: timestamp is the OS
+    # monotonic clock which resets on host reboot, so mono-order does not
+    # equal wall-order for buffers spanning reboots (see real Fujitsu
+    # bundles 2026-06-06 where bunkroom had 38% wall-inverted transitions
+    # under mono-sort). wall_time is UTC epoch and survives reboots.
+    eligible.sort(key=lambda o: o.wall_time)
 
     if len(eligible) < MIN_OBSERVATIONS:
         _LOGGER.debug(
@@ -699,8 +704,10 @@ def fit_greybox(
     if r_1r1c is None:
         return None
 
-    # 2R2C dispatch: needs both enough data and enough time span.
-    timespan_days = (eligible[-1].timestamp - eligible[0].timestamp) / 86400.0
+    # 2R2C dispatch: needs both enough data and enough time span. Uses
+    # wall_time for the same reason as the sort above — mono resets on
+    # reboot, so mono-span understates the true elapsed wall span.
+    timespan_days = (eligible[-1].wall_time - eligible[0].wall_time) / 86400.0
     if (len(eligible) < MIN_OBSERVATIONS_2R2C
             or timespan_days < MIN_TIMESPAN_DAYS_2R2C):
         _LOGGER.debug(
@@ -737,7 +744,8 @@ def _compute_dt_median_min(eligible: list[Observation]) -> float | None:
         return None
     dts: list[float] = []
     for i in range(1, len(eligible)):
-        d = (eligible[i].timestamp - eligible[i - 1].timestamp) / 60.0
+        # wall_time, not mono — see fit_greybox sort comment.
+        d = (eligible[i].wall_time - eligible[i - 1].wall_time) / 60.0
         if d > 0:
             dts.append(round(d, 1))
     if not dts:
@@ -1040,7 +1048,10 @@ def _fit_greybox_2r2c(
     solar_entity = find_solar_entity(model_inputs)
 
     m = len(eligible)
-    timestamps = [o.timestamp for o in eligible]
+    # wall_time, not mono — see fit_greybox sort comment. The PEM dt loop
+    # below (dt = ts[i] - ts[i-1]) must reflect physical elapsed time, not
+    # OS monotonic seconds (which reset on host reboot).
+    timestamps = [o.wall_time for o in eligible]
     room_rate = [o.room_rate for o in eligible]
     t_air = [o.current_c for o in eligible]
     t_out: list[float] = [o.outdoor_temp_c for o in eligible]  # type: ignore[misc]

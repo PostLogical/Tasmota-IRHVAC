@@ -1553,9 +1553,11 @@ class PIController:
         if greybox_due and greybox is not None:
             n_obs_consumed = len(greybox_observations)
             if n_obs_consumed >= 2:
+                # wall_time, not Observation.timestamp (mono — resets on
+                # host reboot, would give negative span across reboots).
                 timespan_seconds = float(
-                    greybox_observations[-1].timestamp
-                    - greybox_observations[0].timestamp
+                    greybox_observations[-1].wall_time
+                    - greybox_observations[0].wall_time
                 )
             else:
                 timespan_seconds = 0.0

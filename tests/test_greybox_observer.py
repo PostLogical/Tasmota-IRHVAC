@@ -826,6 +826,47 @@ class TestFitGreybox2R2C:
         assert bridge.beta[2] is not None
         assert abs(bridge.beta[2] - beta_solar_true) < 0.50
 
+    def test_fit_chronology_preserved_across_simulated_reboot(self):
+        """Observation.timestamp is OS monotonic and resets on host reboot;
+        wall_time is UTC epoch and survives. fit_greybox must reconstruct
+        chronology from wall_time. Sorting by mono interleaves pre-reboot
+        and post-reboot observations across days/weeks of real time.
+
+        Mirrors what the 2026-06-06 real Fujitsu bundles show: every zone
+        had ≥2 mono resets across the buffer span (LR: mono 1518069 → 122
+        across a 2.9h wall gap; bunkroom: 38% of mono-sorted transitions
+        are wall-inverted). The pre-fix sort-by-mono in fit_greybox feeds
+        PEM observations in physically-scrambled order.
+        """
+        from dataclasses import replace
+
+        obs = self._generate_2r2c_observations(n_days=21.0, tick_minutes=10.0)
+        mid = len(obs) // 2
+        tick_seconds = 10.0 * 60.0
+        # Simulate host reboot after obs[mid-1]: wall_time keeps advancing,
+        # but mono resets to 0 and re-accumulates from the next observation.
+        rebooted_obs = list(obs[:mid])
+        for j, o in enumerate(obs[mid:]):
+            rebooted_obs.append(replace(o, timestamp=float(j) * tick_seconds))
+
+        model_inputs = [
+            {"name": "Solar Proxy", "entity_id": "sensor.solar_proxy",
+             "input_role": "solar"},
+        ]
+        result = fit_greybox(rebooted_obs, model_inputs)
+        assert result is not None and result.is_2r2c
+        # Same physical trajectory as the baseline test ⇒ same recovery
+        # tolerance must hold. Pre-fix, this fails wildly because the
+        # mono-sort interleaves the halves.
+        assert abs(result.ua_c - self.UA_C_TRUE) / self.UA_C_TRUE < 0.30, (
+            f"ua_c={result.ua_c:.5f} truth={self.UA_C_TRUE} — fit_greybox is "
+            "processing observations in mono order across the simulated reboot "
+            "instead of wall_time order"
+        )
+        assert abs(result.k_c - self.K_C_TRUE) / self.K_C_TRUE < 0.30, (
+            f"k_c={result.k_c:.5f} truth={self.K_C_TRUE} — see above"
+        )
+
 
 class TestGates2R2C:
     """Quality gates specific to 2R2C results."""
@@ -1134,11 +1175,12 @@ class TestFitGreybox2R2CDefensiveResidualPaths:
         return TestFitGreybox2R2C()._generate_2r2c_observations(**kwargs)
 
     def test_dt_zero_in_residual_loop_is_skipped(self):
-        """A non-monotonic timestamp produces dt<=0 mid-trajectory; the
-        residual_fn skips that tick (residuals[i] = 0.0)."""
+        """A duplicate wall_time produces dt=0 mid-trajectory; the residual_fn
+        skips that tick (residuals[i] = 0.0). Real-world cause: NTP rollback,
+        sensor batch publishing two readings with identical timestamps."""
         obs = self._generate(n_days=21.0, tick_minutes=10.0)
-        # Drag obs[5]'s timestamp BEHIND obs[4]'s so dt_min[5] = 0.
-        obs[5].timestamp = obs[4].timestamp - 60.0
+        # Tie obs[5] wall_time to obs[4] so dt at the post-sort adjacent pair = 0.
+        obs[5].wall_time = obs[4].wall_time
         model_inputs = [
             {"name": "Solar Proxy", "entity_id": "sensor.solar_proxy",
              "input_role": "solar"},
