@@ -1,16 +1,23 @@
 """Append-only observation buffer for grey-box 1R1C/2R2C identification.
 
-Architecture (2026-06-04 redesign):
+Architecture (2026-06-04 redesign; FIFO clarification 2026-06-07):
 
-Greybox uses **fill-and-wipe** semantics paired with the weekly-cadence
+Greybox uses a **rolling FIFO** buffer paired with the weekly-cadence
 gate in ``pi_controller``. Each tick admits an observation (rejecting
-those with no outdoor temperature); at each weekly batch fit, the
-controller consumes ``get_all()``, runs ``fit_greybox()``, promotes the
-posterior into the chain prior (Pathak §4.2), and calls ``clear()``.
-Next week starts with an empty buffer. Across batches there is zero
-observation overlap — continuity of structural parameter estimates is
-carried by the persisted ``PriorState`` chain prior, not by re-fitting
-shared observations.
+those with no outdoor temperature). The buffer grows until it reaches
+``max_size``; once full, the oldest observation is evicted as new ones
+arrive (simple FIFO). At each weekly batch fit, the controller consumes
+``get_all()`` and runs ``fit_greybox()`` on the current buffer contents.
+``clear()`` exists for service / reset paths only — it is NOT called
+on the normal weekly batch cycle.
+
+This means consecutive weekly fits share most of their observations
+(weekly_obs / buffer_window overlap → ~25/26 ≈ 96% at the default
+3-month sizing). Continuity of structural parameter estimates is carried
+by the joint observation history itself, not by re-fitting independent
+weekly windows or by a chain-prior Gaussian summary. The Pathak chain
+prior remains available (``promote_posterior``) for installations where
+it helps, but is OFF by default per [[project_greybox_chain_doesnt_help_yet]].
 
 This replaces the older ``DiversityAwareBuffer`` inheritance with its
 time-window or leverage-scoring policies. That structure was inherited
@@ -18,12 +25,13 @@ from WLS where intra-day operational refresh benefits from sliding-
 window admission scoring. None of it applies to greybox's structural-ID
 purpose:
 
-- No leverage scoring: there is no "which observations to evict when
-  full" decision — the controller wipes everything at batch boundary.
+- No leverage scoring: with a 3-month rolling window every observation
+  participates in some fits; there is no "which observations to evict
+  when full" decision beyond simple FIFO.
 - No D-optimal feature vector caching: nothing consumes it.
 - No info-matrix tracking: nothing consumes it.
-- No swappable policy abstraction: there is one behavior (append; cap
-  at max_size as memory safety; clear() at batch).
+- No swappable policy abstraction: there is one behavior (append; FIFO
+  evict at max_size).
 
 Standalone module — no Home Assistant dependencies. Imports
 ``BufferAddResult`` and ``Observation`` only for type-compatibility with
@@ -39,14 +47,14 @@ from .batch_learning import BufferAddResult, Observation
 
 _LOGGER = logging.getLogger(__name__)
 
-# Memory safety net only. Under the weekly fill-and-wipe cycle the
-# normal high-water mark is one week of observations: at 60 s sensor
-# cadence × 7 d ≈ 10 080. Cap at 32 000 leaves room for faster cadences
-# (e.g. ~20 s ticks for 7 d ≈ 30 240) without practical risk of touching
-# the FIFO drop path. If max_size is ever hit, the oldest observation is
-# dropped — but only as a guardrail; correctness relies on the
-# controller calling ``clear()`` each batch.
-DEFAULT_GREYBOX_BUFFER_SIZE = 32000
+# TODO(#141): sized for 3-month rolling window at the bench's 3-min
+# cadence (90 d × 24 h × 60 min / 3 min = 43 200). Production runs at
+# faster cadences (~60 s) and would need ~130 000 to actually hold
+# 3 months, so this is bench-only for now. Revisit once we've settled
+# on the chain/buffer architecture: either bump to cover production
+# cadence with memory budgeting, or switch to a time-window cap so the
+# same constant works at any cadence.
+DEFAULT_GREYBOX_BUFFER_SIZE = 43200
 
 
 _POLICY_NAME = "append_only"
@@ -111,15 +119,16 @@ class GreyboxBuffer:
 
         evicted_timestamp: float | None = None
         if len(self._buffer) >= self._max_size:
-            # Memory safety net — should never trip under the weekly
-            # fill-and-wipe cycle. Log when it does so anomalous cadences
-            # are visible.
+            # FIFO eviction at max_size: oldest observation drops. Sized
+            # for ~3 months at production cadence; arriving here means
+            # we're naturally rolling the window. Log so anomalous
+            # cadences faster than the window can supports are still
+            # visible.
             evicted_timestamp = self._buffer[0].timestamp
             self._buffer.pop(0)
-            _LOGGER.warning(
-                "Grey-box buffer hit max_size=%d; dropping oldest observation. "
-                "Indicates either a missed clear() at batch boundary or a "
-                "cadence faster than 7d × max_size supports.",
+            _LOGGER.debug(
+                "Grey-box buffer hit max_size=%d; FIFO-evicting oldest "
+                "observation (rolling 3-month window).",
                 self._max_size,
             )
         self._buffer.append(obs)
@@ -165,8 +174,8 @@ class GreyboxBuffer:
             ),
             # ``min_leverage`` field retained as None for backward-compat
             # with diagnostic-snapshot consumers that read it. The leverage
-            # concept is meaningless under fill-and-wipe (no per-observation
-            # eviction score).
+            # concept is meaningless under FIFO eviction (no per-observation
+            # eviction score; oldest always wins).
             "min_leverage": None,
         }
 

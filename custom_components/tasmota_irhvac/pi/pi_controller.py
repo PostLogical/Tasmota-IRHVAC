@@ -236,7 +236,7 @@ BATCH_WLS_HOURS: tuple[int, ...] = (7, 19)
 # Yi 2019). 6.5d (vs exactly 7d) ensures the first 12h batch tick on the
 # 7th day fires; the half-day buffer absorbs clock-drift / startup-timing
 # edge cases.
-GREYBOX_MIN_INTERVAL_SECONDS: float = 6.5 * 24 * 3600.0
+GREYBOX_MIN_INTERVAL_SECONDS: float = 7.0 * 24 * 3600.0
 
 
 class PIController:
@@ -881,11 +881,11 @@ class PIController:
         self._greybox_has_been_good: bool = False
         # Pathak §4.2 transfer learning: per-zone persistent priors. Updated
         # by promote_posterior() after each passing batch fit. Cold start:
-        # all params None → lit-typical defaults apply. Default-ON; user can
-        # opt out via `pi_greybox_prior_chain_enabled=False`.
+        # all params None → lit-typical defaults apply. Default-OFF; user can
+        # opt in via `pi_greybox_prior_chain_enabled=True`.
         self._greybox_prior_state: PriorState = PriorState()
         self._greybox_prior_chain_enabled: bool = config.get(
-            "pi_greybox_prior_chain_enabled", True,
+            "pi_greybox_prior_chain_enabled", False,
         )
         self._last_batch_timestamp: float | None = None
         self._last_batch_wallclock: str = ""  # ISO-8601 wall-clock time
@@ -1509,13 +1509,16 @@ class PIController:
                     self._pi_ki = gain_update.ki
                     self._imc_lambda = gain_update.imc_lambda
 
-        # Emit the GREYBOX_BATCH event for post-hoc chain analysis, then
-        # clear the buffer (fill-and-wipe) when a fit actually ran. Note:
-        # ``greybox`` is the result variable from the fit_greybox() call
-        # above — None when greybox_due was False (we skipped the fit) or
-        # when the fit itself returned None (insufficient data, solver
-        # failure). We only emit + clear on successful fit so a failed
-        # batch keeps its observations available for the next attempt.
+        # Emit the GREYBOX_BATCH event for post-hoc chain analysis when a
+        # fit actually ran. Buffer is NOT cleared on the weekly cycle —
+        # we use a rolling 3-month FIFO buffer per the 2026-06-04
+        # architecture change (formerly fill-and-wipe); see the comment
+        # block below for the rationale. Note: ``greybox`` is the result
+        # variable from the fit_greybox() call above — None when
+        # greybox_due was False (we skipped the fit) or when the fit
+        # itself returned None (insufficient data, solver failure). We
+        # only emit on successful fit so a failed batch doesn't pollute
+        # the chain-analysis history.
         if greybox_due and greybox is not None:
             n_obs_consumed = len(greybox_observations)
             if n_obs_consumed >= 2:
@@ -1551,11 +1554,12 @@ class PIController:
                     chain_promoted_slots=chain_promoted_slots,
                 ),
             )
-            # Fill-and-wipe: consumed observations are now reflected in
-            # the chain prior (if promoted) and persisted state. Drop
-            # them so next week starts fresh — zero observation overlap
-            # across batches; continuity carried by the PriorState chain.
-            self._greybox_buffer.clear()
+            # TODO(#141): formerly fill-and-wipe — now a rolling 3-month
+            # FIFO buffer (DEFAULT_GREYBOX_BUFFER_SIZE in greybox_buffer.py).
+            # Each weekly fit re-uses the prior window's observations;
+            # continuity carried by the joint observation history rather
+            # than a Gaussian-summary chain prior. Revisit once we've
+            # settled on the chain architecture (see future_work #141).
 
         # ── Passive boundary estimation ──
         # Sweep candidate breakpoints over the greybox buffer to find
@@ -4651,11 +4655,18 @@ class PIController:
         comfort_min_c: float | None = None,
         comfort_max_c: float | None = None,
         n_cycles: int = 4,
+        mode: str = "tau_slow",
+        half_cycle_minutes: float | None = None,
     ) -> bool:
         """Start an active plant identification test.
 
         Pauses PI and hands control to the relay test provider.
         Returns True if started, False if preconditions not met.
+
+        ``mode``: ``"tau_slow"`` (legacy Åström-Hägglund relay-feedback,
+        midpoint-crossing-triggered + step-hold) or ``"tau_hp"``
+        (fixed-duration step responses for HP first-order-lag
+        identification; requires ``half_cycle_minutes``).
         """
         if not self._plant_id.enabled:
             _LOGGER.warning("%sPlant test: IMC disabled (tau_seed=0), cannot start", self._log_prefix)
@@ -4685,10 +4696,14 @@ class PIController:
             comfort_min_c=comfort_min_c,
             comfort_max_c=comfort_max_c,
             n_cycles=n_cycles,
+            mode=mode,
+            half_cycle_minutes=half_cycle_minutes,
         )
         _LOGGER.info(
-            "%sPlant test started: amplitude=±%d°C, comfort=[%.1f, %.1f]°C, %d cycles",
-            self._log_prefix, amplitude_c, comfort_min_c, comfort_max_c, n_cycles,
+            "%sPlant test started (mode=%s): amplitude=±%d°C, "
+            "comfort=[%.1f, %.1f]°C, %d cycles%s",
+            self._log_prefix, mode, amplitude_c, comfort_min_c, comfort_max_c, n_cycles,
+            f", half_cycle={half_cycle_minutes:.0f}min" if half_cycle_minutes else "",
         )
         return True
 
@@ -6475,7 +6490,17 @@ class PIController:
                 clamped=obs_clamped,
                 clamped_reason=obs_clamped_reason,
                 supplemental_active=obs_supplemental_active,
-                hp_contribution_uncertain=not hp_definitely_on,
+                # Use the cal_midpoint-based hp_estimated_active (which is
+                # hysteretic and auto-adapts as the boundary estimator
+                # tightens the calibration band) rather than the more
+                # conservative ``hp_definitely_on`` (requires delta < cal_min
+                # = −2°C default). The cal_min-based check flagged ~13.5% of
+                # otherwise-good observations as uncertain in normal
+                # cycling regimes (delta within the ±2°C band around sp),
+                # which corrupts grey-box structural identification (mass
+                # ratio + τ_slow rail). hp_observation_usable (line above)
+                # remains the stricter WLS gate.
+                hp_contribution_uncertain=not hp_estimated_active,
                 during_perturbation=self._auto_perturb.state in (
                     PerturbState.STEP_ACTIVE, PerturbState.RESTORE,
                 ),
