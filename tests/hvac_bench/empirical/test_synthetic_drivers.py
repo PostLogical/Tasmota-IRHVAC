@@ -302,12 +302,15 @@ class TestSimulateInverterHPRoomTemp:
         check_bench_metrics(num_regression, bench_metrics)
 
     def test_capacity_curve_zeroes_below_cutoff(self, bench_metrics, num_regression) -> None:
-        # FUJITSU_HYPERHEAT_CAPACITY has cutoff at -32°C. Below that, HP
-        # cannot heat at all — room should drift toward outdoor.
+        # FUJITSU_HYPERHEAT_CAPACITY uses linear extrapolation below its
+        # lowest anchor (-26°C, ratio 0.54) down to ratio=0 at the
+        # class-specific cutoff. For Fujitsu AOU24 the cutoff is -38°C
+        # (3× lowest-segment-slope rule, see capacity_profiles.py).
+        # Below that, HP capacity is zero — room drifts toward outdoor.
         idx = pd.date_range("2026-01-01", periods=400, freq="5min", tz="UTC")
         cold = pd.DataFrame(
             {
-                "outdoor_temp_c_om": -35.0,  # below cutoff
+                "outdoor_temp_c_om": -40.0,  # below -38°C cutoff
                 "hp_setpoint_c": 20.0,
                 "solar_gain_proxy": 0.0,
             },
@@ -317,9 +320,10 @@ class TestSimulateInverterHPRoomTemp:
             cold, profile=_INVERTER_PROFILE, initial_temp_c=20.0,
             sensor_noise_sigma=0.0, seed=0,
         )
-        # τ=80h, dt=5min×400=33h ≈ 0.41τ; room drops by (1-exp(-0.41))×55=18°C
-        # i.e. lands around 20 - 18 ≈ 2°C. Cutoff means HP can't fight decay.
-        assert room.iloc[-1] < room.iloc[0] - 5.0
+        # τ=80h, dt=5min×400=33h ≈ 0.41τ; ΔT=60°C; room drops by
+        # (1-exp(-0.41))×60=20°C, lands around 20 - 20 = 0°C.
+        # Zero capacity below cutoff means HP can't fight the decay.
+        assert room.iloc[-1] < room.iloc[0] - 10.0
         bench_metrics["room_initial"] = float(room.iloc[0])
         bench_metrics["room_final"] = float(room.iloc[-1])
         bench_metrics["drop"] = float(room.iloc[0] - room.iloc[-1])
