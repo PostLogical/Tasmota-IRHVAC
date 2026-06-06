@@ -234,6 +234,31 @@ class OpenLoopConfig:
     outdoor_schedule: Callable[[float], float] | None = None
     solar_schedule: Callable[[float], float] | None = None
 
+    # HP first-order lag (minutes). 0 = legacy instantaneous gain. Set
+    # >0 to engage the bench's 3-state matrix-exp path (matches production
+    # greybox τ_hp dynamics).
+    tau_hp_minutes: float = 0.0
+
+    # Force-HP-off mask. When ``is_hp_off_fn(tick)`` returns True at tick
+    # k: (a) thermal model is stepped with ``mode="off"`` (HA
+    # HVACMode.OFF equivalent) so HP delivers no heat regardless of
+    # room/sp, (b) the recorded observation gets
+    # ``clamped_reason="no_output"`` so the grey-box fit treats
+    # hp_offset=0 for that tick. Used for engineered free-float
+    # relaxation phases; passes through the natural HP cycling check
+    # otherwise.
+    is_hp_off_fn: Callable[[int], bool] | None = None
+
+    # When True, also tag observations as clamped/no_output whenever the
+    # thermal model's own thermostatic check would idle the HP (heat:
+    # T_a >= sp; cool: T_a <= sp). Default False preserves the original
+    # WLS-oriented behavior (every obs admitted with hp_setpoint set);
+    # set True for grey-box workflows where the production fit interprets
+    # the (sp, T_a) pair through the same active check and we want both
+    # paths to see consistent HP-off labeling. Matches the pattern in
+    # ``test_greybox_tau_hp_open_loop._generate_from_bench``.
+    flag_natural_hp_idle: bool = False
+
 
 @dataclass
 class OpenLoopResult:
@@ -292,6 +317,7 @@ def run_open_loop_probe(config: OpenLoopConfig) -> OpenLoopResult:
         outdoor_temp=initial_outdoor,
         sensor_noise_sigma=config.noise_sigma,
         noise_seed=config.noise_seed,
+        tau_hp_minutes=config.tau_hp_minutes,
         solar_gain=solar_thermal_gain,
         stove_gain=0.0,
     )
@@ -376,6 +402,38 @@ def run_open_loop_probe(config: OpenLoopConfig) -> OpenLoopResult:
         # Drive HP from the scripted excitation (no feedback).
         hp_setpoint = float(config.excitation(tick))
 
+        # Force-off and natural-idle accounting. ``forced_off`` is the
+        # caller's explicit free-float request (Phase 4 of the excitation
+        # protocol) — implemented by passing ``mode="off"`` to the
+        # thermal model, the HA HVACMode.OFF equivalent.
+        # ``naturally_idle`` is the thermal model's own thermostatic-
+        # cycling decision based on pre-step T_a vs the commanded sp
+        # (heat: T_a >= sp; cool: T_a <= sp). With
+        # ``flag_natural_hp_idle=True`` it's surfaced into the
+        # observation; the grey-box fit's own check (line ~1325 of
+        # greybox_observer.py) handles it correctly either way.
+        forced_off = (
+            config.is_hp_off_fn is not None and config.is_hp_off_fn(tick)
+        )
+        step_mode = "off" if forced_off else config.mode
+
+        if config.flag_natural_hp_idle and not forced_off:
+            # Mirror ``ThermalModel2R2C.step``'s own check: use the TRUTH
+            # ``model.room_temp`` rather than the noisy ``sensor_reading``
+            # so the runner's tag agrees with what the simulation
+            # actually did. Same convention as the established
+            # ``_generate_from_bench`` pattern in
+            # ``test_greybox_tau_hp_open_loop``. ``head_sensor_offset``
+            # is ignored here — non-default offsets would slightly
+            # desync.
+            if config.mode == "heat":
+                naturally_idle = model.room_temp >= hp_setpoint
+            else:
+                naturally_idle = model.room_temp <= hp_setpoint
+        else:
+            naturally_idle = False
+        hp_off = forced_off or naturally_idle
+
         # Advance thermal model.
         model.step(
             hp_setpoint=hp_setpoint,
@@ -384,7 +442,7 @@ def run_open_loop_probe(config: OpenLoopConfig) -> OpenLoopResult:
             q_air_extra=q_air_extra,
             q_wall_extra=q_wall_extra,
             tick=tick,
-            mode=config.mode,
+            mode=step_mode,
         )
 
         observations.append(
@@ -400,8 +458,8 @@ def run_open_loop_probe(config: OpenLoopConfig) -> OpenLoopResult:
                 outdoor_temp_c=model.outdoor_temp,
                 room_rate=room_rate,
                 raw_readings=raw_readings,
-                clamped=False,
-                clamped_reason="",
+                clamped=hp_off,
+                clamped_reason="no_output" if hp_off else "",
                 supplemental_active=False,
                 hp_contribution_uncertain=False,
             )

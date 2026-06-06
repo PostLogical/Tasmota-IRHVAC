@@ -161,7 +161,12 @@ class ThermalModel:
         # The linear ODE naturally captures this via g*(sp - T) terms.
         # When room >= setpoint (heating) or room <= setpoint (cooling),
         # the HP idles — zero contribution, g_eff = 0.
-        if mode == "heat":
+        # ``mode == "off"`` is the HA HVACMode.OFF equivalent — HP is
+        # commanded off regardless of room/sp; used by open-loop probes
+        # that need a deterministic free-float phase.
+        if mode == "off":
+            hp_active = False
+        elif mode == "heat":
             hp_active = self.room_temp < self._effective_setpoint
         else:
             hp_active = self.room_temp > self._effective_setpoint
@@ -428,8 +433,13 @@ class ThermalModel2R2C:
         # head sensor (room_temp + offset) is at or above setpoint (heating)
         # or at/below setpoint (cooling).  The offset models the difference
         # between the HP's head unit sensor and our room sensor.
+        # ``mode == "off"`` is the HA HVACMode.OFF equivalent — HP is
+        # commanded off regardless of room/sp; used by open-loop probes
+        # that need a deterministic free-float phase.
         hp_sensed_temp = self.room_temp + self.head_sensor_offset
-        if mode == "heat":
+        if mode == "off":
+            hp_active = False
+        elif mode == "heat":
             hp_active = hp_sensed_temp < self._effective_setpoint
         else:  # cool
             hp_active = hp_sensed_temp > self._effective_setpoint
