@@ -169,16 +169,17 @@ MIN_OBSERVATIONS = 30
 # to identify the wall mode + solar split. Below either, fall back to 1R1C.
 #
 # 2026-06-04 architecture: ``MIN_TIMESPAN_DAYS_2R2C`` reduced from 14d to
-# 6.0d to fit the weekly fill-and-wipe cadence (greybox_buffer.py + the
-# weekly gate in pi_controller). 7d × multiple diurnal cycles + natural
-# HP on/off variability is sufficient for 2R2C identification per lit
-# (Bacher-Madsen 2011, CTSM-R, Sodja 2018, Yi 2019 all use daily-to-
-# weekly windows). The 5-time-constants-of-τ_slow reasoning behind the
-# prior 14d minimum was inappropriately importing a step-response
-# settling rule onto a passive batch-fitting setup. 6.0d gives the
-# first weekly batch a chance to dispatch even with ~0.5d of clock
-# drift from the 6.5d cadence gate; subsequent batches will see the
-# full 7d.
+# 6.0d to fit the weekly batch cadence (greybox_buffer.py rolling FIFO +
+# the weekly gate in pi_controller). 7d × multiple diurnal cycles +
+# natural HP on/off variability is sufficient for 2R2C identification
+# per lit (Bacher-Madsen 2011, CTSM-R, Sodja 2018, Yi 2019 all use
+# daily-to-weekly windows). The 5-time-constants-of-τ_slow reasoning
+# behind the prior 14d minimum was inappropriately importing a step-
+# response settling rule onto a passive batch-fitting setup. 6.0d gives
+# the first weekly batch a chance to dispatch even with ~0.5d of clock
+# drift from the 6.5d cadence gate; subsequent batches see the full
+# accumulated buffer (NOT a fresh 7d — the buffer grows monotonically
+# until ``DEFAULT_GREYBOX_BUFFER_SIZE`` then rolls FIFO).
 MIN_OBSERVATIONS_2R2C = 1500
 MIN_TIMESPAN_DAYS_2R2C = 6.0
 

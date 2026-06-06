@@ -1011,8 +1011,8 @@ class BatchRunPayload:
 
 @dataclass(frozen=True, slots=True)
 class GreyboxBatchPayload:
-    """Emitted at each weekly greybox batch fit (post-Convention-A fill-and-wipe
-    architecture).
+    """Emitted at each weekly greybox batch fit (post-Convention-A rolling
+    FIFO buffer architecture).
 
     Provides the chain-analysis context that post-processing the per-tick log
     cannot derive on its own:
