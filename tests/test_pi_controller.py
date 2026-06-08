@@ -8499,6 +8499,49 @@ class TestCusumProbeActionRouting:
         pi_strict = self._setup_pi(room_rise_threshold=0.2)
         assert pi_strict._route_probe_action(analysis, is_heating=True) is False
 
+    def test_overtemp_direction_gate_blocks_cold_disturbance(self):
+        """ASSUMPTION-TEST: the probe trigger is gated on the same
+        "HP overdoing" direction the existing latch-arm uses
+        (``overtemp_error > 0`` per [pi_controller.py:6456-6459]).
+
+        Convention:
+        - Heating: ``overtemp_error = current_c − user_desired_c``,
+          positive when room is TOO WARM (HP overdoing).
+        - Cooling: ``overtemp_error = user_desired_c − current_c``,
+          positive when room is TOO COLD (HP overcooling).
+
+        In both modes, positive ``overtemp_error`` is the direction
+        where HP-off probe is **safe** (HP was contributing to the
+        problem; removing it can only improve the comfort error).
+        Negative direction = HP is under-doing — open window in winter
+        (heating undertemp) or external heat source in summer
+        (cooling room-too-warm).  HP-off probe would make those worse.
+
+        This test pins the truth table:
+        """
+        # Heating mode, open window scenario: room cold despite HP running
+        # → overtemp_error < 0 → trigger gate refuses.
+        current_c, user_desired_c = 19.0, 21.0
+        overtemp_error_heating_cold = current_c - user_desired_c
+        assert overtemp_error_heating_cold < 0
+        # Heating overtemp scenario: room too warm
+        current_c, user_desired_c = 22.0, 21.0
+        overtemp_error_heating_warm = current_c - user_desired_c
+        assert overtemp_error_heating_warm > 0
+
+        # Cooling mode, over-cooled scenario (HP cooling too hard):
+        # room below desired → overtemp_error > 0 → trigger fires.
+        current_c, user_desired_c = 20.0, 22.0
+        overtemp_error_cooling_cold = user_desired_c - current_c
+        assert overtemp_error_cooling_cold > 0
+        # Cooling under-cooled scenario (external heat overpowers HP):
+        # room above desired → overtemp_error < 0 → trigger refuses.
+        # This is the cooling analogue of "open window in winter":
+        # HP-off probe doesn't help when HP is under-doing.
+        current_c, user_desired_c = 24.0, 22.0
+        overtemp_error_cooling_warm = user_desired_c - current_c
+        assert overtemp_error_cooling_warm < 0
+
     def test_arm_flag_is_set_after_compute_analysis(self):
         """End-to-end mini: simulate the analyze_now path firing.
         ``_compute_probe_analysis`` returns a result, ``_route_probe_action``

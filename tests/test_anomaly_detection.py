@@ -1143,3 +1143,178 @@ class TestCusumPersistence:
         assert len(pi._anomaly_events) >= 1, (
             "post-cooldown detection must resume"
         )
+
+
+class TestCusumChangePointEstimate:
+    """Tests for the Basseville-Nikiforov §2.2.18 change-point MLE
+    extension on SelfStartingCusumState — feeds the buffer pre-window
+    exclusion window for FF refit hygiene when the Probe A action
+    router fires on hp_excess (per [[project-138-phase2-decisions]]
+    §"Buffer pre-window exclusion")."""
+
+    def _warm_window(self, state, *, n: int = 30, base_t: float = 0.0):
+        """Push n IID-Gaussian residuals to warm up the Welford
+        window, then RESET accumulators so subsequent ticks start
+        from S_pos=S_neg=0.  The Welford window stays populated for
+        valid standardization; the reset is just so the test's
+        0→positive transition assertion can fire cleanly.  Run-start
+        tracking semantics are unaffected by this prep — the reset
+        happens BEFORE the shift we're testing."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            update_self_starting_cusum,
+        )
+        rng = random.Random(0)
+        for i in range(n):
+            update_self_starting_cusum(
+                state, residual=rng.gauss(0.0, 1.0),
+                now_mono=base_t + float(i),
+            )
+        state.reset_accumulators()
+
+    def test_change_point_none_when_both_zero(self):
+        """No active run → no change-point candidate."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState,
+        )
+        state = SelfStartingCusumState()
+        assert state.change_point_estimate() is None
+
+    def test_run_start_set_on_zero_to_positive_transition(self):
+        """ASSUMPTION-TEST: when S_pos goes 0 → positive, run_start
+        captures the timestamp.  Subsequent positive ticks keep the
+        same run_start (the run is continuing)."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState, update_self_starting_cusum,
+        )
+        state = SelfStartingCusumState()
+        self._warm_window(state, n=30, base_t=0.0)
+        assert state.s_pos == 0.0  # warm-up shouldn't drive accumulator
+        # Now push a large positive residual to drive S_pos non-zero.
+        # The transition timestamp is what we expect to capture.
+        transition_t = 100.0
+        update_self_starting_cusum(
+            state, residual=5.0, now_mono=transition_t,
+        )
+        assert state.s_pos > 0
+        assert state.s_pos_run_start_mono == transition_t
+        # Continuing positive shouldn't move the run_start.
+        update_self_starting_cusum(
+            state, residual=5.0, now_mono=transition_t + 1.0,
+        )
+        assert state.s_pos_run_start_mono == transition_t
+
+    def test_run_start_cleared_when_accumulator_returns_to_zero(self):
+        """When S_pos returns to 0 (CUSUM-restart), run_start
+        clears.  Next non-zero transition starts a NEW run."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState, update_self_starting_cusum,
+        )
+        state = SelfStartingCusumState()
+        self._warm_window(state, n=30, base_t=0.0)
+        # Drive S_pos up
+        update_self_starting_cusum(state, residual=5.0, now_mono=100.0)
+        assert state.s_pos > 0
+        assert state.s_pos_run_start_mono == 100.0
+        # Now feed negative residuals to drive S_pos back to 0.
+        for i in range(20):
+            update_self_starting_cusum(
+                state, residual=-3.0, now_mono=101.0 + i,
+            )
+        assert state.s_pos == 0.0
+        assert state.s_pos_run_start_mono is None
+        # New positive transition → fresh run_start
+        update_self_starting_cusum(state, residual=5.0, now_mono=200.0)
+        assert state.s_pos > 0
+        assert state.s_pos_run_start_mono == 200.0
+
+    def test_change_point_returns_active_accumulator_run_start(self):
+        """ASSUMPTION-TEST: when S_pos is active, change_point_estimate
+        returns S_pos's run_start.  Symmetric for S_neg.  When both are
+        active (rare), the larger wins."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState, update_self_starting_cusum,
+        )
+        state = SelfStartingCusumState()
+        self._warm_window(state, n=30, base_t=0.0)
+        # Positive shift → S_pos run
+        update_self_starting_cusum(state, residual=5.0, now_mono=100.0)
+        assert state.s_pos > 0
+        assert state.change_point_estimate() == 100.0
+
+        # Reset S_pos via large negative residuals (run_start clears)
+        for i in range(20):
+            update_self_starting_cusum(
+                state, residual=-3.0, now_mono=101.0 + i,
+            )
+        # S_neg should now be active (got pushed up by negative
+        # residuals).  Change-point should track S_neg's run_start.
+        assert state.s_neg > 0
+        cp = state.change_point_estimate()
+        assert cp is not None
+        assert cp == state.s_neg_run_start_mono
+
+    def test_change_point_survives_serialization(self):
+        """ASSUMPTION-TEST: persistence round-trip preserves run_start
+        timestamps so change-point estimates remain valid across HA
+        restarts (matches the rest of SelfStartingCusumState's persist
+        behavior)."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState, update_self_starting_cusum,
+        )
+        state = SelfStartingCusumState()
+        self._warm_window(state, n=30, base_t=0.0)
+        update_self_starting_cusum(state, residual=5.0, now_mono=100.0)
+        run_start_before = state.s_pos_run_start_mono
+        assert run_start_before == 100.0
+
+        # Persist → restore
+        snapshot = state.as_dict()
+        restored = SelfStartingCusumState.from_dict(snapshot)
+        assert restored.s_pos_run_start_mono == run_start_before
+        assert restored.change_point_estimate() == 100.0
+
+    def test_change_point_estimate_after_alarm(self):
+        """End-to-end: after the SSC alarms on a sustained shift, the
+        change-point estimate points to the start of the shift run."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState, update_self_starting_cusum,
+        )
+        state = SelfStartingCusumState()
+        self._warm_window(state, n=40, base_t=0.0)
+        # Inject a sustained shift starting at t=100.0.  Push hard
+        # enough to alarm within a few samples.
+        alarmed_at = None
+        for i in range(30):
+            t = 100.0 + i
+            alarmed, _, _ = update_self_starting_cusum(
+                state, residual=5.0, now_mono=t,
+            )
+            if alarmed and alarmed_at is None:
+                alarmed_at = t
+        assert alarmed_at is not None, "shift should have triggered alarm"
+        # Change-point estimate should be at or near 100.0 (the first
+        # tick of the shift).  Allow a small lag (within ~5 ticks) for
+        # the first tick to actually push S_pos above zero — the
+        # standardized statistic may need 1-2 samples to clear k.
+        cp = state.change_point_estimate()
+        assert cp is not None
+        assert 100.0 <= cp <= 105.0, (
+            f"change-point {cp} should be near shift start (100.0)"
+        )
+
+    def test_reset_accumulators_clears_run_starts(self):
+        """When the controller calls reset_accumulators (Lucas-Crosier
+        post-alarm), both accumulators AND their run_starts clear."""
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            SelfStartingCusumState, update_self_starting_cusum,
+        )
+        state = SelfStartingCusumState()
+        self._warm_window(state, n=30, base_t=0.0)
+        update_self_starting_cusum(state, residual=5.0, now_mono=100.0)
+        assert state.s_pos_run_start_mono == 100.0
+        state.reset_accumulators()
+        assert state.s_pos == 0.0
+        assert state.s_neg == 0.0
+        assert state.s_pos_run_start_mono is None
+        assert state.s_neg_run_start_mono is None
+        assert state.change_point_estimate() is None

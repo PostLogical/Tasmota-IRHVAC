@@ -213,11 +213,44 @@ class SelfStartingCusumState:
     # mean/variance computation each update. Deque so age-based eviction
     # is O(1) at the front.
     window: deque[tuple[float, float]] = field(default_factory=deque)
+    # Change-point MLE tracking (Basseville-Nikiforov "Detection of
+    # Abrupt Changes" §2.2.18): timestamp of when each accumulator's
+    # current "run" began.  A run starts when the accumulator goes
+    # 0 → positive (CUSUM-restart), ends when it returns to 0.  At
+    # alarm time, the change-point estimate for the relevant
+    # accumulator is its run-start timestamp — feeds the buffer
+    # pre-window exclusion for FF refit hygiene (probe A action
+    # routing when hp_excess detected).
+    s_pos_run_start_mono: float | None = None
+    s_neg_run_start_mono: float | None = None
 
     @property
     def n(self) -> int:
         """Current window size (= n in the Hawkins-Olwell formulas)."""
         return len(self.window)
+
+    def change_point_estimate(self) -> float | None:
+        """Most-recent run start for whichever accumulator is non-zero.
+
+        Returns the timestamp (monotonic) when the CUSUM run that
+        produced the current accumulator value began — Basseville-
+        Nikiforov §2.2.18 MLE for the change-point.  Callers use this
+        at alarm-time to bound the buffer pre-window exclusion window
+        (FF observations from before this time are presumed clean of
+        whatever bias produced the residual shift).
+
+        Returns None when both accumulators are at zero (no active
+        run; no change-point candidate).  When both are positive
+        (rare), the larger accumulator wins as the most-recently
+        active signal.
+        """
+        if self.s_pos == 0 and self.s_neg == 0:
+            return None
+        # Pick the accumulator with the larger value (the one driving
+        # toward alarm) and return its run-start.
+        if self.s_pos > self.s_neg:
+            return self.s_pos_run_start_mono
+        return self.s_neg_run_start_mono
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize for persistence."""
@@ -225,6 +258,8 @@ class SelfStartingCusumState:
             "s_pos": self.s_pos,
             "s_neg": self.s_neg,
             "window": [(float(t), float(r)) for t, r in self.window],
+            "s_pos_run_start_mono": self.s_pos_run_start_mono,
+            "s_neg_run_start_mono": self.s_neg_run_start_mono,
         }
 
     @classmethod
@@ -233,6 +268,8 @@ class SelfStartingCusumState:
         state = cls(
             s_pos=float(d.get("s_pos", 0.0)),
             s_neg=float(d.get("s_neg", 0.0)),
+            s_pos_run_start_mono=d.get("s_pos_run_start_mono"),
+            s_neg_run_start_mono=d.get("s_neg_run_start_mono"),
         )
         for t, r in d.get("window", []):
             state.window.append((float(t), float(r)))
@@ -242,10 +279,14 @@ class SelfStartingCusumState:
         """Reset S⁺/S⁻ to 0 (after an alarm fires; Lucas-Crosier 1982).
 
         Window is preserved — σ̂ continues to track residual distribution
-        across the alarm event.
+        across the alarm event.  Run-start timestamps cleared along
+        with the accumulators (a fresh run starts on the next
+        non-zero increment).
         """
         self.s_pos = 0.0
         self.s_neg = 0.0
+        self.s_pos_run_start_mono = None
+        self.s_neg_run_start_mono = None
 
 
 def update_self_starting_cusum(
@@ -316,9 +357,22 @@ def update_self_starting_cusum(
         # Fallback: treat scaled T as Gaussian. Reasonable for n > 30.
         U = T_scaled
 
-    # 6. CUSUM update
+    # 6. CUSUM update.  Capture pre-update state for run-start
+    # transition detection (Basseville-Nikiforov §2.2.18 change-point
+    # MLE): a run starts when the accumulator transitions 0 →
+    # positive, ends when it returns to 0.
+    prev_s_pos = state.s_pos
+    prev_s_neg = state.s_neg
     state.s_pos = max(0.0, state.s_pos + U - k)
     state.s_neg = max(0.0, state.s_neg - U - k)
+    if state.s_pos > 0 and prev_s_pos == 0:
+        state.s_pos_run_start_mono = now_mono
+    elif state.s_pos == 0:
+        state.s_pos_run_start_mono = None
+    if state.s_neg > 0 and prev_s_neg == 0:
+        state.s_neg_run_start_mono = now_mono
+    elif state.s_neg == 0:
+        state.s_neg_run_start_mono = None
 
     # 7. Append to window for next call
     state.window.append((now_mono, residual))

@@ -6355,9 +6355,27 @@ class PIController:
         # comfort) is the next follow-up.  Default-OFF via
         # ``_cusum_probe_enabled`` so production behavior unchanged
         # until bench validation.
+        # Overtemp-direction gate: only fire probe when room is on the
+        # too-warm side of the user's desired (positive overtemp).
+        # Mirrors the existing latch-arming gate.  The CUSUM raw alarm
+        # fires on either S_pos or S_neg (no direction filter), which
+        # means undertemp events (e.g., open window in winter pushing
+        # the room cold, heating-mode S_pos accumulator) can also
+        # trigger the alarm flag.  Without this gate, an undertemp
+        # alarm would force HP-off for ~8min, worsening comfort.  Per
+        # [[project-138-phase2-decisions]]: probe is an overtemp tool;
+        # other directions get filtered by the routing layer, but it's
+        # cleaner (and saves the comfort hit) to filter at trigger.
+        if is_heating:
+            _probe_overtemp_error = current_c - user_desired_c
+        elif is_cooling:
+            _probe_overtemp_error = user_desired_c - current_c
+        else:  # pragma: no cover — defensive: outer mode gate blocks neither
+            _probe_overtemp_error = 0.0
         _cusum_alarm_for_probe = (
             self._cusum_armed_this_tick
             and self._cusum_probe_enabled
+            and _probe_overtemp_error > 0
         )
         _cal_band_active = self._regime_probe.state in (
             ProbeState.BASELINE, ProbeState.PROBE,
