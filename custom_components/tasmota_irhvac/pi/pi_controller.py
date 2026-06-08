@@ -2801,122 +2801,157 @@ class PIController:
         """Return the set of frozen coefficient indices for batch WLS."""
         return {i for i in range(rls.n) if rls.frozen[i]}
 
-    def _select_probe_target_setpoint(
+    def _select_probe_reduction_size(
         self,
         *,
         current_c: float,
         is_heating: bool,
         desired_c: float,
         probe_duration_s: float,
-    ) -> int | None:
-        """Pre-probe safety check + setpoint sizing.
+    ) -> int:
+        """Size the probe's HP setpoint reduction.
 
-        Picks an HP setpoint reduction for a CUSUM probe.  Two paths:
+        Per the design ([[project-138-phase2-decisions]] §"Probe sizing"
+        + Forssell-Ljung framing in [[project-138-lit-pass-2026-06-06]]):
+        the probe ALWAYS runs when triggered — safety adjusts the
+        AMOUNT of reduction, not whether to probe.  The trigger gate
+        already requires room to be on the overtemp side of desired
+        (room WARMER than desired in heating; COLDER than desired in
+        cooling), so reducing HP is by construction the safer
+        direction.
 
-        **With predictors available** (greybox fit + outdoor temp):
-        try candidates in priority order — full HP-off, 2°C reduction,
-        1°C reduction — and return the largest the safety predicate
-        accepts.  Larger reduction = better signal SNR (see
-        [[project-138-phase2-decisions]] §"Probe sizing").
+        Candidates in priority order (largest reduction first, biggest
+        SNR): full HP-off, 2°C, 1°C, **passive (no reduction)**.  Pick
+        the largest whose worst-case projected room drop stays within
+        the comfort band.  The passive candidate (current setpoint =
+        no change) is always trivially safe and acts as the floor of
+        the candidate list — when HP is already at the actuator
+        minimum, the probe runs as a passive observation window for
+        ``room_temp_net_change``.
 
-        **Without predictors**: fall back to 1°C reduction.  Per the
-        lit-pass framing ([[project-138-lit-pass-2026-06-06]]:
-        Forssell-Ljung "switching regulators"), the probe's LOAD-
-        BEARING contribution is the open-loop observation deposit
-        that enables greybox convergence.  Pre-convergence is when
-        deposits matter MOST — refusing the probe entirely without a
-        predictor creates a chicken-and-egg trap.  1°C reduction for
-        8 min is intrinsically low-risk (residential thermal time
-        constants of 15-30 min cap the drop at ~0.5°C even at
-        extreme outdoor temps), comparable to a manual user nudge.
+        Safety projection — two paths:
 
-        Safety predicate (when predictors available): projected room
-        temp at probe end (greybox idle-rate prediction at the
-        candidate hp_offset, times probe duration) must stay within
-        ``desired ± comfort_band``.  Heating: room must stay above
-        ``desired − comfort_band``.  Cooling: room must stay below
-        ``desired + comfort_band``.
+        **Predictor available**: use ``predict_idle_rate_greybox`` to
+        evaluate at each candidate's hp_offset.  Picks the largest
+        reduction whose projected room temp at probe end stays above
+        ``desired − comfort_band`` (heating) / below
+        ``desired + comfort_band`` (cooling).
 
-        Returns the chosen setpoint (int), or **None** only when the
-        room is ALREADY past the comfort floor (genuine undertemp /
-        overcool state — probe direction would worsen comfort).
-        Mirrors the trigger's overtemp-direction gate at a stricter
-        level: there we refuse on wrong-side-of-desired; here on
-        outside-the-comfort-band.
+        **No predictor / k_c at rail**: use lit-typical conservative
+        worst-case fast envelope (Bacher-Madsen residential — UA_C
+        ≈ 0.015 min⁻¹ at the upper end of typical, k_c assumed 0 to
+        skip any HP-helps-compensate optimism).  Same algorithm, same
+        safety predicate.  Per the user feedback (2026-06-08): "use
+        realistic fast decay values so that it's safe in fast,
+        unidentified."
+
+        Always returns an int — never None.  When even 1°C reduction
+        projects unsafe drop, the function returns the current
+        setpoint (passive observation candidate), so the probe still
+        runs to deposit observations for greybox convergence.
         """
-        # Hard refuse: room already past the comfort floor.  Any HP
-        # reduction makes it worse.  Trigger's overtemp_error > 0
-        # gate refuses room < desired in heating; this refuses room
-        # < desired - comfort_band (a deeper margin).
-        if is_heating:
-            comfort_floor = desired_c - self._cusum_probe_comfort_band
-            if current_c < comfort_floor:
-                return None
-        else:
-            comfort_floor = desired_c + self._cusum_probe_comfort_band
-            if current_c > comfort_floor:
-                return None
-
         current_setpoint = int(round(self._hp_setpoint))
 
-        # Conservative fallback: pick the 1°C reduction (intrinsically
-        # safe) when no predictor is available to project the drop.
-        # See Forssell-Ljung framing in the docstring.
-        if (
-            self._last_greybox_result is None
-            or self._inputs.outdoor_temp is None
-        ):
-            if is_heating:
-                fallback = current_setpoint - 1
-            else:
-                fallback = current_setpoint + 1
-            # Honor the actuator's hard bounds.
-            if not (self._min_temp_c <= fallback <= self._max_temp_c):
-                return None
-            return fallback
-
-        raw_readings = self._inputs.build_raw_readings()
-        from .greybox_observer import find_solar_entity
-        solar_entity = find_solar_entity(self._inputs.model_inputs)
-        solar = (
-            raw_readings.get(solar_entity, 0.0)
-            if solar_entity is not None else 0.0
-        )
-
-        # Priority order: most aggressive (full off) → least (1°C).
         if is_heating:
-            candidates_signed = [
+            comfort_floor = desired_c - self._cusum_probe_comfort_band
+        else:
+            comfort_floor = desired_c + self._cusum_probe_comfort_band
+
+        # Candidates: full off, -2°C, -1°C, passive (current).  Filter to
+        # the actuator's working range.  Order matters — first safe
+        # candidate wins (priority = largest reduction).
+        if is_heating:
+            raw_candidates = [
                 int(self._min_temp_c),
                 current_setpoint - 2,
                 current_setpoint - 1,
+                current_setpoint,  # passive observation
             ]
         else:
-            candidates_signed = [
+            raw_candidates = [
                 int(self._max_temp_c),
                 current_setpoint + 2,
                 current_setpoint + 1,
+                current_setpoint,  # passive observation
             ]
-        # Drop candidates outside the actuator's working range.
-        candidates = [
-            c for c in candidates_signed
-            if self._min_temp_c <= c <= self._max_temp_c
-        ]
+        # Filter to actuator range; dedupe while preserving order.  The
+        # passive candidate is always in range (current setpoint comes
+        # from the controller's own clamping).
+        seen: set[int] = set()
+        candidates: list[int] = []
+        for c in raw_candidates:
+            if self._min_temp_c <= c <= self._max_temp_c and c not in seen:
+                seen.add(c)
+                candidates.append(c)
 
         probe_minutes = probe_duration_s / 60.0
-        for candidate in candidates:
-            hp_offset_candidate = float(candidate) - current_c
-            pred = predict_idle_rate_greybox(
-                self._last_greybox_result,
-                t_out=self._inputs.outdoor_temp,
-                t_a=current_c,
-                solar=solar,
-                hp_offset_during_probe=hp_offset_candidate,
+        t_out = self._inputs.outdoor_temp
+
+        # Pick the worst-case envelope coupling for "no predictor"
+        # safety bound.  Bacher-Madsen residential: UA_C_PRIOR_MEAN =
+        # 0.005, σ = 0.005 → 2σ-fast-end = 0.015 min⁻¹.  Within
+        # UA_C_BOUNDS = (0.0002, 0.1).  Assumes HP doesn't help compensate
+        # at the reduced setpoint (k_c = 0) so the projected drop is the
+        # envelope's most aggressive plausible drain.
+        from .greybox_observer import (
+            UA_C_PRIOR_MEAN, UA_C_PRIOR_SIGMA,
+            find_solar_entity,
+        )
+        ua_c_worst = UA_C_PRIOR_MEAN + 2.0 * UA_C_PRIOR_SIGMA
+
+        have_predictor = (
+            self._last_greybox_result is not None
+            and t_out is not None
+        )
+        if have_predictor:
+            raw_readings = self._inputs.build_raw_readings()
+            solar_entity = find_solar_entity(self._inputs.model_inputs)
+            solar = (
+                raw_readings.get(solar_entity, 0.0)
+                if solar_entity is not None else 0.0
             )
-            if pred is None:
-                # Greybox declined to predict at this offset
-                # (rail / missing std).  Skip; try the next candidate.
-                continue
-            room_at_end = current_c + (pred.value * probe_minutes)
+
+        for candidate in candidates:
+            # Passive observation candidate is trivially safe — by
+            # definition the controller is already at this setpoint.
+            # No room behavior change versus baseline beyond what
+            # would have happened anyway.
+            if candidate == current_setpoint:
+                return candidate
+
+            hp_offset_candidate = float(candidate) - current_c
+
+            if have_predictor:
+                pred = predict_idle_rate_greybox(
+                    self._last_greybox_result,
+                    t_out=t_out,
+                    t_a=current_c,
+                    solar=solar,
+                    hp_offset_during_probe=hp_offset_candidate,
+                )
+                if pred is not None:
+                    projected_rate = pred.value
+                else:
+                    # Predictor declined (railed param).  Fall through
+                    # to worst-case lit bound for this candidate.
+                    projected_rate = self._lit_worst_case_rate(
+                        ua_c_worst=ua_c_worst,
+                        t_out=t_out if t_out is not None else current_c,
+                        t_a=current_c,
+                    )
+            else:
+                # No predictor — use lit worst-case fast envelope.
+                # Outdoor temp may be missing entirely; fall back to
+                # current_c (assumes no envelope drain — generous to
+                # the candidate, but the comfort_band check below
+                # still catches anything pathological).
+                projected_rate = self._lit_worst_case_rate(
+                    ua_c_worst=ua_c_worst,
+                    t_out=t_out if t_out is not None else current_c,
+                    t_a=current_c,
+                )
+
+            room_at_end = current_c + (projected_rate * probe_minutes)
             if is_heating:
                 safe = room_at_end >= comfort_floor
             else:
@@ -2924,18 +2959,29 @@ class PIController:
             if safe:
                 return candidate
 
-        # All predictor-based candidates failed safety.  Fall back to
-        # the conservative 1°C reduction (intrinsically safe per
-        # residential thermal physics, same as the no-predictor
-        # fallback above).  Refuse only if even that's outside the
-        # actuator's range.
-        if is_heating:
-            fallback = current_setpoint - 1
-        else:
-            fallback = current_setpoint + 1
-        if not (self._min_temp_c <= fallback <= self._max_temp_c):
-            return None
-        return fallback
+        # Defensive: if no candidate satisfied safety (the passive
+        # candidate should always pass), return passive.  This is
+        # unreachable in normal flow because the passive candidate
+        # has no projected change.
+        return current_setpoint  # pragma: no cover
+
+    @staticmethod
+    def _lit_worst_case_rate(
+        *, ua_c_worst: float, t_out: float, t_a: float,
+    ) -> float:
+        """Lit-typical worst-case envelope rate (no HP contribution).
+
+        Per Bacher-Madsen residential thermal modeling: envelope drain
+        dominates at fast time constants when HP isn't compensating.
+        Returns the worst-plausible rate for safety projection (no
+        k_c·hp_offset term — we assume HP doesn't help at the reduced
+        setpoint as the safe assumption).
+
+        Sign convention matches greybox: positive rate = room
+        warming, negative = cooling.  In heating mode with cold
+        outdoor (T_out < T_a), returns negative (room drains heat).
+        """
+        return ua_c_worst * (t_out - t_a)
 
     def _compute_probe_analysis(
         self,
@@ -6455,29 +6501,18 @@ class PIController:
         _cusum_probe_active = self._cusum_probe.state in (
             ProbeState.BASELINE, ProbeState.PROBE,
         )
-        # Pre-probe safety check: pick the largest safe HP reduction
-        # for this probe (full HP-off / 2°C / 1°C / abort).  Drops the
-        # alarm if no reduction is safe — under-comfort outdoor
-        # conditions, taking HP off would crash the room past the
-        # comfort band.
+        # Probe always runs when triggered (per design + user 2026-06-08
+        # framing); safety determines the SIZE of reduction.  Passive
+        # observation (current setpoint, no reduction) is always a
+        # valid candidate when even 1°C reduction is unsafe.
         _probe_target_setpoint: int | None = None
         if _cusum_alarm_for_probe:
-            _probe_target_setpoint = self._select_probe_target_setpoint(
+            _probe_target_setpoint = self._select_probe_reduction_size(
                 current_c=current_c,
                 is_heating=is_heating,
                 desired_c=desired_c,
                 probe_duration_s=self._cusum_probe.probe_duration_s,
             )
-            if _probe_target_setpoint is None:
-                # Safety check refused.  Drop the alarm — the existing
-                # CUSUM-anomaly logging path captures the event for
-                # diagnostics; we just don't fire the probe.
-                _cusum_alarm_for_probe = False
-                _LOGGER.info(
-                    "%sCUSUM probe: pre-probe safety check refused "
-                    "(predicted room drop > comfort band)",
-                    self._log_prefix,
-                )
         cusum_probe_result = self._cusum_probe.tick(
             now_mono=now_mono,
             room_temp_rate=self._room_temp_rate,

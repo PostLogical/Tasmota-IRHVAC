@@ -8206,7 +8206,7 @@ class TestCusumProbeWiring:
 
 
 class TestCusumProbeSafetyCheck:
-    """Tests for ``_select_probe_target_setpoint`` — the pre-probe
+    """Tests for ``_select_probe_reduction_size`` — the pre-probe
     safety check (per [[project-138-phase2-decisions]] §"Probe sizing
     — scales to safety budget")."""
 
@@ -8235,52 +8235,77 @@ class TestCusumProbeSafetyCheck:
         )
         return pi
 
-    def test_falls_back_to_1c_when_no_greybox(self):
-        """ASSUMPTION-TEST: without a greybox fit, fall back to 1°C
-        reduction (intrinsically safe per residential thermal time
-        constants).  Per Forssell-Ljung framing (lit-pass memo):
-        probe DEPOSIT is load-bearing for getting greybox to
-        converge; refusing pre-convergence creates a chicken-and-egg
-        trap.  1°C is comparable to a manual user nudge."""
+    def test_uses_lit_worst_case_when_no_greybox(self):
+        """ASSUMPTION-TEST: without a greybox fit, project room drop
+        using lit-typical worst-case fast envelope (Bacher-Madsen
+        UA_C_PRIOR_MEAN + 2σ ≈ 0.015 min⁻¹).  Same algorithm as
+        predictor-available case; just different coefficient source.
+        Probe still runs (deposit-load-bearing per Forssell-Ljung)."""
         config = make_pi_config()
         config["pi_cusum_probe_enabled"] = True
         entity = FakePIEntity(config)
         pi = entity._pi
-        pi._inputs.outdoor_temp = 5.0
+        # Mild outdoor + cold delta only 5°C: worst case rate ≈
+        # 0.015 · (-5) = -0.075 °C/min × 8 min = -0.6°C drop.  Within
+        # default 1°C comfort band → larger reduction acceptable.
+        pi._inputs.outdoor_temp = 16.0
         pi._last_greybox_result = None
         pi._hp_setpoint = 22.0
-        result = pi._select_probe_target_setpoint(
+        result = pi._select_probe_reduction_size(
             current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
-        # Heating + 1°C reduction = 22 - 1 = 21
-        assert result == 21
+        # Some reduction is safe; expect a real reduction (not just
+        # passive observation).
+        assert result is not None
+        assert result < 22  # actual reduction, not passive
 
-    def test_falls_back_to_1c_when_no_outdoor_temp(self):
+    def test_uses_lit_worst_case_when_no_outdoor_temp(self):
         pi = self._setup_pi()
         pi._inputs.outdoor_temp = None
         pi._hp_setpoint = 22.0
-        result = pi._select_probe_target_setpoint(
+        result = pi._select_probe_reduction_size(
             current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
-        assert result == 21
+        # With no outdoor temp, worst-case rate = 0 → any candidate
+        # safe → largest reduction picked.
+        assert result == int(pi._min_temp_c)
 
-    def test_returns_none_when_room_already_past_comfort_floor(self):
-        """ASSUMPTION-TEST: refusing the probe is correct ONLY when
-        the room is already past the comfort floor (genuine undertemp
-        in heating / overcool in cooling).  Adding cooling-direction
-        probe to an already-cold room makes it worse — no deposit
-        value justifies that."""
+    def test_passive_observation_when_no_reduction_safe(self):
+        """ASSUMPTION-TEST: when even 1°C reduction projects unsafe
+        drop, fall through to passive observation (current setpoint).
+        Probe still runs — room temp net change is the diagnostic
+        signal; we just don't change HP behavior."""
         pi = self._setup_pi()
-        pi._hp_setpoint = 23.0
-        # comfort_band default 1.0 → comfort_floor = desired - 1 = 20
-        # current_c = 19.5 is BELOW floor.
-        result = pi._select_probe_target_setpoint(
-            current_c=19.5, is_heating=True,
+        # Extreme cold outdoor → even 1°C reduction projects huge drop
+        pi._inputs.outdoor_temp = -50.0
+        pi._last_greybox_result = None
+        pi._hp_setpoint = 22
+        result = pi._select_probe_reduction_size(
+            current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
-        assert result is None
+        # All real reductions unsafe; passive (= current setpoint) wins
+        assert result == 22
+
+    def test_hp_at_min_returns_passive(self):
+        """ASSUMPTION-TEST: when HP already at the actuator minimum,
+        no further reduction is physically possible.  Pass through the
+        current setpoint as a passive observation — the probe still
+        runs, room_temp_net_change still measures whether external
+        sources are heating the room.  Per the user's 2026-06-08
+        catch: 'safe by definition to turn HP-off for a probe' when
+        we're already at the floor."""
+        pi = self._setup_pi(outdoor_temp=18.0)
+        pi._hp_setpoint = int(pi._min_temp_c)  # already at floor
+        result = pi._select_probe_reduction_size(
+            current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
+        )
+        # Returns current_setpoint (= min_temp_c) — passive observation.
+        # NEVER None.
+        assert result == int(pi._min_temp_c)
 
     def test_picks_full_hp_off_when_outdoor_mild(self):
         """Mild outdoor + ua_c modest → minimal envelope drain → safe to
@@ -8297,33 +8322,33 @@ class TestCusumProbeSafetyCheck:
             outdoor_temp=18.0,  # mild
         )
         pi._hp_setpoint = 22.0
-        result = pi._select_probe_target_setpoint(
+        result = pi._select_probe_reduction_size(
             current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
         # Should pick full HP-off (= min_temp_c) — mildest case
         assert result == int(pi._min_temp_c)
 
-    def test_falls_back_to_1c_when_all_predictor_candidates_unsafe(self):
+    def test_falls_back_to_passive_when_all_predictor_candidates_unsafe(self):
         """ASSUMPTION-TEST: when predictor-based safety check rejects
-        every candidate (very cold + tight comfort band), fall back
-        to 1°C reduction (intrinsically safe per thermal physics)
-        rather than refuse the probe entirely.  Deposit-load-bearing
-        per Forssell-Ljung — refusing wastes a learning opportunity."""
+        every reduction (very cold + tight comfort band), fall through
+        to passive observation (current setpoint).  Probe still runs;
+        room_temp_net_change is the diagnostic signal.  Deposit-
+        load-bearing per Forssell-Ljung — refusing wastes a learning
+        opportunity."""
         pi = self._setup_pi(
             ua_c=0.05, k_c=0.05,
             outdoor_temp=-20.0,
             comfort_band=0.1,
         )
         pi._hp_setpoint = 23.0
-        result = pi._select_probe_target_setpoint(
+        result = pi._select_probe_reduction_size(
             current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
-        # Predictor rejects all candidates → fallback to 1°C reduction
-        # = 23 - 1 = 22 (not None).  Room (21.0) is above the
-        # comfort floor (21.0 - 0.1 = 20.9), so probe is allowed.
-        assert result == 22
+        # All reductions rejected → passive observation (= current
+        # setpoint 23).  Never None.
+        assert result == 23
 
     def test_prefers_larger_reduction_when_safe(self):
         """ASSUMPTION-TEST: when multiple reductions are safe, prefer
@@ -8333,7 +8358,7 @@ class TestCusumProbeSafetyCheck:
             ua_c=0.005, k_c=0.010, outdoor_temp=18.0,
         )
         pi._hp_setpoint = 22.0  # current setpoint 22°C
-        result = pi._select_probe_target_setpoint(
+        result = pi._select_probe_reduction_size(
             current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
@@ -8356,27 +8381,36 @@ class TestCusumProbeSafetyCheck:
             comfort_band=2.0,
         )
         pi._hp_setpoint = 22.0  # cooling: room being held at 22
-        result = pi._select_probe_target_setpoint(
+        result = pi._select_probe_reduction_size(
             current_c=22.5, is_heating=False,
             desired_c=22.0, probe_duration_s=480.0,
         )
         # Full HP-off in cooling = max_temp_c
         assert result == int(pi._max_temp_c)
 
-    def test_alarm_drops_only_when_room_already_past_floor(self):
-        """End-to-end: the alarm is DROPPED (probe doesn't fire) only
-        when the room is already past the comfort floor.  When merely
-        unsafe predictions exist but room is above floor, we fall
-        back to 1°C — deposit-load-bearing per the lit pass."""
+    def test_probe_always_runs_passive_observation_floor(self):
+        """ASSUMPTION-TEST: per the design + user 2026-06-08 framing,
+        the probe ALWAYS runs when triggered.  Even in scenarios where
+        the trigger gate didn't filter (test fixture calls helper
+        directly with arbitrary room temp), the helper returns the
+        passive observation candidate as the floor — never None.
+
+        Distinct from the trigger gate's overtemp_error > 0 check,
+        which prevents the probe from triggering at all in wrong-
+        direction CUSUM alarms.  This helper, when called, always
+        sizes a probe."""
         pi = self._setup_pi(comfort_band=1.0)
-        pi._hp_setpoint = 23.0
-        # current_c = 19 = desired - 2 → BELOW floor (20 = desired - 1).
-        result = pi._select_probe_target_setpoint(
+        pi._hp_setpoint = 23
+        # current_c = 19 below comfort floor (20 = desired - 1).  In
+        # practice the trigger gate refuses this case; the helper
+        # itself still returns a valid setpoint (passive observation).
+        result = pi._select_probe_reduction_size(
             current_c=19.0, is_heating=True,
             desired_c=21.0,
             probe_duration_s=pi._cusum_probe.probe_duration_s,
         )
-        assert result is None
+        # Passive observation = current setpoint = 23
+        assert result == 23
 
 
 class TestCusumProbeActionRouting:
