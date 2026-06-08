@@ -5410,27 +5410,30 @@ class PIController:
         cusum_pos_crossed = self._cusum_state.s_pos > CUSUM_H_HAWKINS
         cusum_neg_crossed = self._cusum_state.s_neg > CUSUM_H_HAWKINS
 
-        # CUSUM_ANOMALY trigger (#135): set per-tick flag for the
-        # latch arming block if the alarm sign matches the active
-        # mode. The overtemp_error > 0 second filter is applied at
-        # consumption time (in the latch block), so a sign-matched
-        # alarm with room currently below desired flips the flag but
-        # produces no latch arming. See `local/tools/_135_path5_fp_audit`
-        # for the design study.
-        if self._cusum_overtemp_arming_enabled:
-            sign_matches_mode = (
-                (is_heating and cusum_neg_crossed)
-                or (is_cooling and cusum_pos_crossed)
-            )
-            if sign_matches_mode:
-                self._cusum_armed_this_tick = True
-                # Snapshot fire-time context — accumulators are about
-                # to reset, so capture peak now for the LatchArmedEvent
-                # that will be recorded on next tick's consumption.
-                self._cusum_arming_context = {
-                    "residual": round(residual, 3),
-                    "peak_cusum": round(peak, 1),
-                }
+        # CUSUM_ANOMALY trigger (#135 / #138): set per-tick flag when
+        # the alarm sign matches the active mode.  Decoupled from the
+        # legacy `_cusum_overtemp_arming_enabled` kill switch as of
+        # the Probe A wiring (#138) — the flag fires regardless of
+        # the kill switch, and the LEGACY consumer at the latch-arm
+        # site applies the kill switch separately.  This lets the new
+        # Probe A path consume the flag even when the legacy direct-
+        # arm path is disabled.  See `local/tools/_135_path5_fp_audit`
+        # for the original two-filter design study; the legacy
+        # consumer still applies the overtemp_error > 0 second filter
+        # at consumption time.
+        sign_matches_mode = (
+            (is_heating and cusum_neg_crossed)
+            or (is_cooling and cusum_pos_crossed)
+        )
+        if sign_matches_mode:
+            self._cusum_armed_this_tick = True
+            # Snapshot fire-time context — accumulators are about
+            # to reset, so capture peak now for the LatchArmedEvent
+            # that will be recorded on next tick's consumption.
+            self._cusum_arming_context = {
+                "residual": round(residual, 3),
+                "peak_cusum": round(peak, 1),
+            }
         event = AnomalyEvent(
             start_time=now,
             start_mono=now_mono,
@@ -6584,8 +6587,13 @@ class PIController:
         # (not in CUSUM) because (a) it uses CURRENT overtemp_error not
         # the value at CUSUM-fire time, and (b) keeps CUSUM concerned
         # only with detection, not latch policy.
+        # Legacy direct-CUSUM-to-latch consumer (#135 Option-B).
+        # Gated by the kill switch HERE (the flag is set
+        # unconditionally upstream, so Probe A can also consume it).
         cusum_anomaly_arm = (
-            self._cusum_armed_this_tick and overtemp_error > 0
+            self._cusum_armed_this_tick
+            and overtemp_error > 0
+            and self._cusum_overtemp_arming_enabled
         )
         # Always clear the flag — consumed or not — so a stale True
         # never carries across ticks.

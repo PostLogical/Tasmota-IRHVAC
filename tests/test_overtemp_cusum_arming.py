@@ -116,10 +116,17 @@ def _feed_residuals(
 
 def _make_entity(*, mode: HVACMode = HVACMode.HEAT, outdoor_c: float = 5.0,
                  cusum_overtemp_arming_enabled: bool = True):
-    """FakePIEntity with outdoor sensor + CUSUM-arming toggle."""
-    overrides = {}
-    if not cusum_overtemp_arming_enabled:
-        overrides["pi_cusum_overtemp_arming_enabled"] = False
+    """FakePIEntity with outdoor sensor + CUSUM-arming toggle.
+
+    Always sets ``pi_cusum_overtemp_arming_enabled`` explicitly so the
+    test outcome doesn't depend on ``make_pi_config``'s default for that
+    flag.  The CUSUM gate decoupling (#138) moved the legacy kill-switch
+    check to the consumer site, so tests that manually set
+    ``_cusum_armed_this_tick=True`` to simulate a CUSUM fire must ALSO
+    set the kill switch (else the consumer refuses)."""
+    overrides = {
+        "pi_cusum_overtemp_arming_enabled": cusum_overtemp_arming_enabled,
+    }
     config = make_pi_config(overrides)
     entity = FakePIEntity(config)
     entity._attr_hvac_mode = mode
@@ -223,8 +230,17 @@ class TestCusumArmingSignFilter:
 class TestCusumArmingKillSwitch:
     """CUSUM arming inert when `pi_cusum_overtemp_arming_enabled` is False."""
 
-    def test_flag_never_set_when_disabled(self):
-        """Sign-matched CUSUM alarm + arming disabled → flag stays False."""
+    def test_flag_set_but_consumer_inert_when_disabled(self):
+        """Sign-matched CUSUM alarm + arming disabled → flag may be set
+        (so Probe A #138 can read it independently of the legacy kill
+        switch), but the LEGACY consumer ignores it (no latch event).
+
+        Pre-#138: the kill switch gated the FLAG SET site, so the flag
+        never went True when disabled.  Post-#138: kill switch moved to
+        the consumer, so the flag set is decoupled from the legacy
+        action.  This lets the new Probe A wiring read the alarm even
+        when the legacy direct-to-latch path is off (which is the
+        production default + the Probe A precondition)."""
         ctrl = _make_cusum_controller(cusum_overtemp_arming_enabled=False)
         sigma = 0.15
         _feed_residuals(ctrl, [-8.0 * sigma] * 5, sigma=sigma)
@@ -232,8 +248,11 @@ class TestCusumArmingKillSwitch:
             "CUSUM and HA Repairs path still fire when CUSUM arming disabled "
             "— only the latch-arming side is gated"
         )
-        assert ctrl._cusum_armed_this_tick is False, (
-            "Kill switch off → no CUSUM latch arming"
+        # The flag is now allowed to be True; what matters is the LEGACY
+        # latch-arming consumer doesn't act on it.  Consumer behavior is
+        # exercised in TestCusumArmingOvertempGate.
+        assert ctrl._latch_armed_events == [], (
+            "Kill switch off → no CUSUM_ANOMALY latch event emitted"
         )
 
 
