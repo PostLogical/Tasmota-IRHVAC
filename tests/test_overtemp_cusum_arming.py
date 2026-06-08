@@ -164,6 +164,13 @@ class TestCusumArmingSignFilter:
 
         Idling HP on positive residual in heat mode would freeze the user
         when the system is fighting a cold leak. Sign filter is mandatory.
+
+        ASSUMPTION-TEST: this also means the Probe A trigger
+        (which reads ``_cusum_armed_this_tick``) inherits the sign filter
+        for free.  Open-window-in-winter scenarios drive S+ in heating
+        (PI winds up to compensate for cold leak) — no probe fires,
+        no comfort-worsening HP-off action.  Per user 2026-06-08:
+        'cold disturbances cooling the room' are correctly filtered.
         """
         ctrl = _make_cusum_controller()
         sigma = 0.15
