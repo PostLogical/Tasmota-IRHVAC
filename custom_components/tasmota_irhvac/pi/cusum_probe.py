@@ -217,6 +217,13 @@ class CusumTriggeredProbe:
     def probes_completed(self) -> int:
         return self._probes_completed
 
+    @property
+    def probe_duration_s(self) -> float:
+        """Configured PROBE-phase duration in seconds.  Exposed so the
+        caller's pre-probe safety check can project room temp at the
+        end of the probe."""
+        return self._probe_min_duration_s
+
     # ── Main tick ────────────────────────────────────────────────────
 
     def tick(

@@ -511,6 +511,31 @@ class PIController:
             enabled=self._cusum_probe_enabled,
         )
         self._last_probe_analysis: ProbeAnalysis | None = None
+        # Comfort band (°C) used by the pre-probe safety check: we
+        # refuse to take HP-off action that would push room temp past
+        # ``desired ± comfort_band`` at the projected probe end.  Default
+        # 1°C — tight enough to protect comfort during cold-snap probes,
+        # loose enough that mild-weather probes pass freely.  See
+        # [[project-138-phase2-decisions]] §"Probe sizing — scales to
+        # safety budget."
+        self._cusum_probe_comfort_band: float = float(
+            config.get("pi_cusum_probe_comfort_band", 1.0),
+        )
+        # Threshold for "room continued toward overtemp during HP-off
+        # probe" — the load-bearing additive-detection signal.  Heating:
+        # net_change > threshold means room rose (something other than
+        # HP heated it).  Cooling: < -threshold (room dropped despite
+        # HP-off, additive cooling source).  0.1°C corresponds to ~2σ
+        # noise floor on 8-min probe windows at typical sensor noise.
+        self._cusum_probe_room_rise_threshold: float = float(
+            config.get("pi_cusum_probe_room_rise_threshold", 0.1),
+        )
+        # Per-tick flag set by the probe-action router when probe
+        # analysis signals warrant latch arming.  Consumed by the
+        # existing latch-arming OR-condition at the
+        # ``_uncontrollable_entry_latch`` assignment site; cleared
+        # after consumption (same pattern as ``_cusum_armed_this_tick``).
+        self._probe_latch_arm_this_tick: bool = False
 
         # Passive boundary estimation: detects HP on/off transition from
         # residual room_rate vs delta.  Always on — works in observe-only.
@@ -2746,6 +2771,103 @@ class PIController:
         """Return the set of frozen coefficient indices for batch WLS."""
         return {i for i in range(rls.n) if rls.frozen[i]}
 
+    def _select_probe_target_setpoint(
+        self,
+        *,
+        current_c: float,
+        is_heating: bool,
+        desired_c: float,
+        probe_duration_s: float,
+    ) -> int | None:
+        """Pre-probe safety check + setpoint sizing.
+
+        Picks the **largest** safe HP setpoint reduction for a CUSUM
+        probe.  Candidates in priority order: full HP-off, 2°C reduction,
+        1°C reduction.  Larger reduction = better signal SNR (see
+        [[project-138-phase2-decisions]] §"Probe sizing"), so prefer
+        the largest the safety predicate accepts.
+
+        Safety predicate: projected room temp at probe end (using the
+        greybox idle-rate prediction at the candidate hp_offset, times
+        probe duration) must stay within ``desired ± comfort_band``.
+        Heating: room must stay above ``desired − comfort_band``.
+        Cooling: room must stay below ``desired + comfort_band``.
+
+        Returns the chosen setpoint (int), or **None** if even 1°C
+        reduction would crash comfort — in which case the caller MUST
+        drop the CUSUM alarm and not fire the probe.
+
+        Returns None also when no greybox fit is available (without a
+        physics-grounded predictor, the safety projection is
+        unreliable; conservative default = don't probe).  WLS rate
+        β_hp_offset is NOT used as fallback here even though it is in
+        ``_compute_probe_analysis`` — analysis vs safety have different
+        risk profiles: analysis-time errors are bounded (misclassified
+        verdict, observation still deposits), while safety-time errors
+        mean comfort crashes.  Stay conservative.
+        """
+        if self._last_greybox_result is None:
+            return None
+        if self._inputs.outdoor_temp is None:
+            return None
+
+        if is_heating:
+            comfort_floor = desired_c - self._cusum_probe_comfort_band
+        else:
+            comfort_floor = desired_c + self._cusum_probe_comfort_band
+
+        raw_readings = self._inputs.build_raw_readings()
+        from .greybox_observer import find_solar_entity
+        solar_entity = find_solar_entity(self._inputs.model_inputs)
+        solar = (
+            raw_readings.get(solar_entity, 0.0)
+            if solar_entity is not None else 0.0
+        )
+
+        current_setpoint = int(round(self._hp_setpoint))
+        # Priority order: most aggressive (full off) → least (1°C).
+        if is_heating:
+            candidates_signed = [
+                int(self._min_temp_c),
+                current_setpoint - 2,
+                current_setpoint - 1,
+            ]
+        else:
+            candidates_signed = [
+                int(self._max_temp_c),
+                current_setpoint + 2,
+                current_setpoint + 1,
+            ]
+        # Drop candidates outside the actuator's working range.
+        candidates = [
+            c for c in candidates_signed
+            if self._min_temp_c <= c <= self._max_temp_c
+        ]
+
+        probe_minutes = probe_duration_s / 60.0
+        for candidate in candidates:
+            hp_offset_candidate = float(candidate) - current_c
+            pred = predict_idle_rate_greybox(
+                self._last_greybox_result,
+                t_out=self._inputs.outdoor_temp,
+                t_a=current_c,
+                solar=solar,
+                hp_offset_during_probe=hp_offset_candidate,
+            )
+            if pred is None:
+                # Greybox declined to predict at this offset
+                # (rail / missing std).  Skip; try the next candidate.
+                continue
+            room_at_end = current_c + (pred.value * probe_minutes)
+            if is_heating:
+                safe = room_at_end >= comfort_floor
+            else:
+                safe = room_at_end <= comfort_floor
+            if safe:
+                return candidate
+
+        return None
+
     def _compute_probe_analysis(
         self,
         measurements,  # ProbeMeasurements from cusum_probe
@@ -2835,6 +2957,47 @@ class PIController:
             greybox=gb_pred,
             wls=wls_pred,
         )
+
+    def _route_probe_action(
+        self,
+        analysis: ProbeAnalysis,
+        is_heating: bool,
+    ) -> bool:
+        """Map probe analysis signals to a latch-arm decision.
+
+        Returns True iff the probe outcome warrants arming the over-
+        temp latch via ``LatchArmingTrigger.CUSUM_ANOMALY``.  The two
+        triggering conditions (per [[project-138-phase2-decisions]]
+        §"Action mapping") are independent — either is sufficient:
+
+        1. **Room continued toward overtemp during HP-off** — additive
+           source acting independently of HP.  Heating mode:
+           ``room_temp_net_change > threshold``.  Cooling mode:
+           ``< -threshold``.  HP-off is safe because HP isn't the
+           cause; latching prevents HP from adding to the disturbance
+           when it re-engages.
+        2. **HP was overdriving** (``hp_excess_significant``) —
+           multiplicative FF mis-id.  Removing HP fixed the overshoot.
+           Latching keeps HP at min briefly until either the next FF
+           refit lands or the room recovers; the existing
+           ``overtemp_error ≤ 0`` exit will release naturally.
+
+        Returns False otherwise (probe revealed no actionable signal —
+        the analysis still records to ``_last_probe_analysis`` for
+        diagnostics and the observation deposits to the greybox buffer
+        via the normal recording flow, but no controller action).
+        """
+        # Direction-aware room temp signal.  Heating mode: net_change
+        # > threshold means room rose despite HP-off.  Cooling mode:
+        # symmetric (negative net_change beyond -threshold).
+        net = analysis.room_temp_net_change
+        threshold = self._cusum_probe_room_rise_threshold
+        if is_heating:
+            room_continued_toward_overtemp = net > threshold
+        else:
+            room_continued_toward_overtemp = net < -threshold
+
+        return room_continued_toward_overtemp or analysis.hp_excess_significant
 
     def _evaluate_feature_unlocks(
         self,
@@ -6202,6 +6365,29 @@ class PIController:
         _cusum_probe_active = self._cusum_probe.state in (
             ProbeState.BASELINE, ProbeState.PROBE,
         )
+        # Pre-probe safety check: pick the largest safe HP reduction
+        # for this probe (full HP-off / 2°C / 1°C / abort).  Drops the
+        # alarm if no reduction is safe — under-comfort outdoor
+        # conditions, taking HP off would crash the room past the
+        # comfort band.
+        _probe_target_setpoint: int | None = None
+        if _cusum_alarm_for_probe:
+            _probe_target_setpoint = self._select_probe_target_setpoint(
+                current_c=current_c,
+                is_heating=is_heating,
+                desired_c=desired_c,
+                probe_duration_s=self._cusum_probe.probe_duration_s,
+            )
+            if _probe_target_setpoint is None:
+                # Safety check refused.  Drop the alarm — the existing
+                # CUSUM-anomaly logging path captures the event for
+                # diagnostics; we just don't fire the probe.
+                _cusum_alarm_for_probe = False
+                _LOGGER.info(
+                    "%sCUSUM probe: pre-probe safety check refused "
+                    "(predicted room drop > comfort band)",
+                    self._log_prefix,
+                )
         cusum_probe_result = self._cusum_probe.tick(
             now_mono=now_mono,
             room_temp_rate=self._room_temp_rate,
@@ -6209,9 +6395,7 @@ class PIController:
             hp_setpoint=int(self._hp_setpoint),
             is_heating=is_heating,
             cusum_alarm=_cusum_alarm_for_probe,
-            probe_target_setpoint=(
-                int(self._min_temp_c) if _cusum_alarm_for_probe else None
-            ),
+            probe_target_setpoint=_probe_target_setpoint,
             is_clamped=(
                 _cal_band_active
                 or (
@@ -6237,6 +6421,15 @@ class PIController:
             self._last_probe_analysis = self._compute_probe_analysis(
                 m, t_a_at_analyze=current_c,
             )
+            # Map signals to action.  Only set the latch-arm flag when
+            # the analysis is non-None (need k_c-anchored signals to
+            # interpret) and routing says arm.  The existing latch OR
+            # picks up _probe_latch_arm_this_tick below.
+            if self._last_probe_analysis is not None:
+                if self._route_probe_action(
+                    self._last_probe_analysis, is_heating,
+                ):
+                    self._probe_latch_arm_this_tick = True
 
         # Boundary estimator Layer 2: track room_rate after setpoint changes
         self._boundary_estimator.tick(
@@ -6330,10 +6523,23 @@ class PIController:
         # never carries across ticks.
         self._cusum_armed_this_tick = False
 
+        # Probe-driven latch arm (Probe A, #138).  Set by the action
+        # router at the ANALYZE tick when probe analysis signals warrant
+        # latching (room continued toward overtemp during HP-off, OR
+        # hp_excess significant).  Gated by overtemp_error > 0 — same
+        # principle as cusum_anomaly_arm: detection is one layer,
+        # latch-policy gate is here.
+        probe_latch_arm = (
+            self._probe_latch_arm_this_tick and overtemp_error > 0
+        )
+        # Clear the flag after read so it's never stale across ticks.
+        self._probe_latch_arm_this_tick = False
+
         if (not hp_estimated_active
                 or (mode_flip_to_heat_event and overtemp_error > 0)
                 or path_4_sustained_disturbance
-                or cusum_anomaly_arm):
+                or cusum_anomaly_arm
+                or probe_latch_arm):
             self._uncontrollable_entry_latch = True
         elif overtemp_error <= 0.0:
             self._uncontrollable_entry_latch = False
@@ -6375,6 +6581,48 @@ class PIController:
         # Always clear the fire-time context — consumed or not — so it
         # can't be replayed on a later tick.
         self._cusum_arming_context = None
+
+        # Probe-driven latch arming event (Probe A).  Same trigger value
+        # as cusum_anomaly_arm (per [[project-138-phase2-decisions]]:
+        # single CUSUM_ANOMALY value; diagnostic distinctions live in
+        # the details payload).  Details carry the probe analysis
+        # signals so debug bundles can reconstruct what fired the
+        # latch.
+        if probe_latch_arm and self._last_probe_analysis is not None:
+            mode_label = "heat" if is_heating else "cool"
+            now_utc = self._utcnow_fn()
+            analysis = self._last_probe_analysis
+            details = {
+                "source": "probe_a",
+                "hp_contribution": round(analysis.hp_contribution, 5),
+                "hp_excess": round(analysis.hp_excess, 5),
+                "hp_excess_significant": analysis.hp_excess_significant,
+                "non_hp_excess": (
+                    round(analysis.non_hp_excess, 5)
+                    if analysis.non_hp_excess is not None else None
+                ),
+                "non_hp_excess_significant": analysis.non_hp_excess_significant,
+                "room_temp_net_change": round(analysis.room_temp_net_change, 5),
+                "predictors_disagree": analysis.predictors_disagree,
+                "notes": list(analysis.notes),
+            }
+            self._latch_armed_events.append(LatchArmedEvent(
+                time=now_utc,
+                mono=now_mono,
+                trigger=LatchArmingTrigger.CUSUM_ANOMALY,
+                mode=mode_label,
+                overtemp_error=round(overtemp_error, 3),
+                details=details,
+            ))
+            self._emit_event(
+                TickEventKind.OVERTEMP_LATCH_ARMED,
+                LatchArmedPayload(
+                    trigger=LatchArmingTrigger.CUSUM_ANOMALY.value,
+                    mode=mode_label,
+                    overtemp_error=round(overtemp_error, 3),
+                    details=details,
+                ),
+            )
 
         # Over-temp regime gate — rate-based redesign (#108).
         #

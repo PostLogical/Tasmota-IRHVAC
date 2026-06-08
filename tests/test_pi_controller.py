@@ -8203,3 +8203,341 @@ class TestCusumProbeWiring:
         )
         assert pi._cusum_probe.state.name == "IDLE"
         assert result.probe_active is False
+
+
+class TestCusumProbeSafetyCheck:
+    """Tests for ``_select_probe_target_setpoint`` — the pre-probe
+    safety check (per [[project-138-phase2-decisions]] §"Probe sizing
+    — scales to safety budget")."""
+
+    def _setup_pi(self, *, ua_c: float = 0.005, k_c: float = 0.025,
+                  c0: float = 0.0, alpha_c: float = 0.05,
+                  outdoor_temp: float = 5.0,
+                  comfort_band: float = 1.0):
+        config = make_pi_config()
+        config["pi_cusum_probe_enabled"] = True
+        config["pi_cusum_probe_comfort_band"] = comfort_band
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = outdoor_temp
+        from custom_components.tasmota_irhvac.pi.greybox_observer import (
+            GreyboxResult,
+        )
+        pi._last_greybox_result = GreyboxResult(
+            n_observations=100, n_hp_on=80, n_hp_off=20,
+            c0=c0, ua_c=ua_c, k_c=k_c, alpha_c=alpha_c,
+            tau_eff=1.0 / ua_c if ua_c > 0 else 0.0,
+            residual_rms=0.002, cost=1.0, n_function_evals=10,
+            param_std_err={
+                "c0": 0.0005, "ua_c": 1e-4,
+                "k_c": 5e-4, "alpha_c": 5e-3,
+            },
+        )
+        return pi
+
+    def test_returns_none_when_no_greybox(self):
+        """ASSUMPTION-TEST: without a greybox fit, the safety check
+        can't project the room drop reliably → return None (don't
+        probe).  WLS rate β_hp_offset is NOT used as fallback here
+        (conservative; analysis can use it, safety can't)."""
+        config = make_pi_config()
+        config["pi_cusum_probe_enabled"] = True
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = None
+        result = pi._select_probe_target_setpoint(
+            current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
+        )
+        assert result is None
+
+    def test_returns_none_when_no_outdoor_temp(self):
+        pi = self._setup_pi()
+        pi._inputs.outdoor_temp = None
+        result = pi._select_probe_target_setpoint(
+            current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
+        )
+        assert result is None
+
+    def test_picks_full_hp_off_when_outdoor_mild(self):
+        """Mild outdoor + ua_c modest → minimal envelope drain → safe to
+        go full HP-off.  Should return min_temp."""
+        # ua_c=0.005, T_out=15, T_a=21 → outdoor_delta=-6
+        # Idle rate (at full HP-off): 0 + 0.005·(-6) + 0.025·(15-21) + 0.05·0
+        # = -0.030 + (-0.15) = -0.180 °C/min — way too aggressive.
+        # Let me reconsider: at full HP-off, hp_offset = min_temp - current_c.
+        # min_temp default ≈ ?. Look at FakePIEntity config.
+        # For mild test: keep outdoor close to current, k_c small.
+        pi = self._setup_pi(
+            ua_c=0.005,   # modest envelope coupling, well above lower rail
+            k_c=0.010,    # modest HP gain, well above lower rail
+            outdoor_temp=18.0,  # mild
+        )
+        pi._hp_setpoint = 22.0
+        result = pi._select_probe_target_setpoint(
+            current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
+        )
+        # Should pick full HP-off (= min_temp_c) — mildest case
+        assert result == int(pi._min_temp_c)
+
+    def test_returns_none_when_all_candidates_unsafe(self):
+        """ASSUMPTION-TEST: when outdoor is very cold AND room is at
+        desired (close to comfort floor), even a 1°C reduction crashes
+        comfort → return None."""
+        # Set up extreme cold + tight comfort band so even 1°C reduction
+        # over 8 min crashes the room past desired - comfort_band.
+        pi = self._setup_pi(
+            ua_c=0.05,   # strong envelope coupling (lots of drain)
+            k_c=0.05,    # strong HP gain — 1°C reduction is meaningful
+            outdoor_temp=-20.0,  # super cold
+            comfort_band=0.1,    # tight band
+        )
+        pi._hp_setpoint = 23.0
+        result = pi._select_probe_target_setpoint(
+            current_c=21.0,  # at desired
+            is_heating=True,
+            desired_c=21.0,
+            probe_duration_s=480.0,
+        )
+        # All candidates (full off, -2°C, -1°C) project a drop past
+        # the 0.1°C comfort band → None.
+        assert result is None
+
+    def test_prefers_larger_reduction_when_safe(self):
+        """ASSUMPTION-TEST: when multiple reductions are safe, prefer
+        the largest (better signal SNR — see project-138-phase2-decisions
+        §'Probe sizing')."""
+        pi = self._setup_pi(
+            ua_c=0.005, k_c=0.010, outdoor_temp=18.0,
+        )
+        pi._hp_setpoint = 22.0  # current setpoint 22°C
+        result = pi._select_probe_target_setpoint(
+            current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
+        )
+        # In mild conditions, full HP-off (min_temp_c, typically 16°C)
+        # should be safe → preferred over -2°C or -1°C.
+        assert result == int(pi._min_temp_c)
+
+    def test_cooling_mode_symmetric(self):
+        """ASSUMPTION-TEST: cooling mode uses ``desired + comfort_band``
+        as the upper safety bound (room must stay below it).  Candidate
+        setpoints reduce HP cooling effort → setpoint goes UP from
+        current_setpoint, capped at max_temp_c.
+
+        Comfort band widened to 2°C to make full HP-off comfortably
+        safe; the symmetric structure (heating min vs cooling max) is
+        what we're testing here, not band tuning."""
+        pi = self._setup_pi(
+            ua_c=0.005, k_c=0.010,
+            outdoor_temp=24.0,  # mild summer
+            comfort_band=2.0,
+        )
+        pi._hp_setpoint = 22.0  # cooling: room being held at 22
+        result = pi._select_probe_target_setpoint(
+            current_c=22.5, is_heating=False,
+            desired_c=22.0, probe_duration_s=480.0,
+        )
+        # Full HP-off in cooling = max_temp_c
+        assert result == int(pi._max_temp_c)
+
+    def test_alarm_drops_when_safety_refuses(self):
+        """End-to-end: with safety predicate refusing all candidates,
+        the alarm shouldn't fire the probe."""
+        pi = self._setup_pi(
+            ua_c=0.05, k_c=0.05, outdoor_temp=-20.0,
+            comfort_band=0.1,
+        )
+        pi._hp_setpoint = 23.0
+        # Direct test of the helper — the wiring uses it the same way.
+        result = pi._select_probe_target_setpoint(
+            current_c=21.0, is_heating=True,
+            desired_c=21.0,
+            probe_duration_s=pi._cusum_probe.probe_duration_s,
+        )
+        assert result is None
+        # Confirm the in-tick wiring would have set probe_target_setpoint=None
+        # and dropped the alarm.  (We don't drive the full tick here;
+        # the helper return-value contract is the integration point.)
+
+
+class TestCusumProbeActionRouting:
+    """Tests for ``_route_probe_action`` — mapping probe analysis
+    signals to a latch-arm decision (per [[project-138-phase2-decisions]]
+    §"Action mapping")."""
+
+    def _setup_pi(self, *, room_rise_threshold: float = 0.1):
+        config = make_pi_config()
+        config["pi_cusum_probe_enabled"] = True
+        config["pi_cusum_probe_room_rise_threshold"] = room_rise_threshold
+        entity = FakePIEntity(config)
+        return entity._pi
+
+    def _make_analysis(
+        self,
+        *,
+        room_temp_net_change: float = 0.0,
+        hp_excess_significant: bool = False,
+        non_hp_excess_significant: bool = False,
+    ):
+        """Build a minimal ProbeAnalysis with the routing-relevant fields."""
+        from custom_components.tasmota_irhvac.pi.probe_classifier import (
+            ProbeAnalysis,
+        )
+        return ProbeAnalysis(
+            baseline_rate=0.04,
+            probe_rate=0.0,
+            room_temp_start=21.0,
+            room_temp_end=21.0 + room_temp_net_change,
+            hp_offset_at_baseline=2.0,
+            hp_offset_during_probe=-5.0,
+            hp_contribution=0.04,
+            hp_excess=0.014 if hp_excess_significant else 0.001,
+            non_hp_excess=(
+                0.014 if non_hp_excess_significant else None
+            ),
+            room_temp_net_change=room_temp_net_change,
+            greybox_prediction=None, wls_prediction=None,
+            consensus_prediction=None, consensus_std_err=None,
+            predictors_disagree=False,
+            hp_excess_significant=hp_excess_significant,
+            non_hp_excess_significant=non_hp_excess_significant,
+            notes=(),
+        )
+
+    def test_room_rose_during_probe_arms_latch(self):
+        """ASSUMPTION-TEST: in heating mode, net_change > threshold (room
+        ended higher than it started despite HP-off) → additive source
+        acting → arm latch."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.2,  # 0.2°C rise > 0.1 threshold
+            hp_excess_significant=False,
+        )
+        assert pi._route_probe_action(analysis, is_heating=True) is True
+
+    def test_room_below_threshold_does_not_arm_by_itself(self):
+        """Net change < threshold + no HP excess → no arm (false positive)."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.05,  # under threshold
+            hp_excess_significant=False,
+        )
+        assert pi._route_probe_action(analysis, is_heating=True) is False
+
+    def test_hp_excess_alone_arms_latch(self):
+        """ASSUMPTION-TEST: HP excess significant even without room rise
+        → multiplicative fault (HP overdriving) → arm latch.  The
+        room may have reversed (HP-off fixed it), which means
+        room_temp_net_change ≤ 0 in heating mode — the test fixture
+        has net_change=0 to isolate the hp_excess signal."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.0,
+            hp_excess_significant=True,
+        )
+        assert pi._route_probe_action(analysis, is_heating=True) is True
+
+    def test_both_signals_co_occur_arms_latch(self):
+        """Multiplicative + additive simultaneously — both signals fire,
+        latch arms (single ANY-true OR)."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.3,
+            hp_excess_significant=True,
+        )
+        assert pi._route_probe_action(analysis, is_heating=True) is True
+
+    def test_clean_probe_does_not_arm(self):
+        """Neither signal — probe revealed no actionable issue.  CUSUM
+        was a false positive."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.0,
+            hp_excess_significant=False,
+        )
+        assert pi._route_probe_action(analysis, is_heating=True) is False
+
+    def test_cooling_mode_negative_net_change_arms(self):
+        """ASSUMPTION-TEST: cooling mode is symmetric — net_change
+        < -threshold means room dropped during HP-off (additive cooling
+        source, like an open window in summer).  Arm latch."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=-0.2,  # room dropped 0.2°C
+            hp_excess_significant=False,
+        )
+        assert pi._route_probe_action(analysis, is_heating=False) is True
+
+    def test_cooling_mode_positive_net_change_does_not_arm(self):
+        """ASSUMPTION-TEST: in cooling mode, a positive net_change is
+        the wrong sign for additive cooling — HP being off would normally
+        cause room to rise (envelope), so this isn't a probe-relevant
+        signal.  Doesn't arm (unless hp_excess fires separately)."""
+        pi = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.2,  # room rose (expected in cooling+HP-off)
+            hp_excess_significant=False,
+        )
+        assert pi._route_probe_action(analysis, is_heating=False) is False
+
+    def test_threshold_is_configurable(self):
+        """ASSUMPTION-TEST: room_rise_threshold via config tunes
+        sensitivity.  Same net_change can arm or not depending on
+        threshold."""
+        # With default threshold 0.1, net_change=0.15 arms
+        pi_default = self._setup_pi()
+        analysis = self._make_analysis(
+            room_temp_net_change=0.15, hp_excess_significant=False,
+        )
+        assert pi_default._route_probe_action(analysis, is_heating=True) is True
+
+        # With higher threshold 0.2, same net_change doesn't arm
+        pi_strict = self._setup_pi(room_rise_threshold=0.2)
+        assert pi_strict._route_probe_action(analysis, is_heating=True) is False
+
+    def test_arm_flag_is_set_after_compute_analysis(self):
+        """End-to-end mini: simulate the analyze_now path firing.
+        ``_compute_probe_analysis`` returns a result, ``_route_probe_action``
+        returns True → ``_probe_latch_arm_this_tick`` is set."""
+        pi = self._setup_pi()
+        from custom_components.tasmota_irhvac.pi.greybox_observer import (
+            GreyboxResult,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = GreyboxResult(
+            n_observations=100, n_hp_on=80, n_hp_off=20,
+            c0=0.001, ua_c=0.005, k_c=0.013,  # k_c under-seeded
+            alpha_c=0.05, tau_eff=200.0, residual_rms=0.002,
+            cost=1.0, n_function_evals=10,
+            param_std_err={
+                "c0": 0.0005, "ua_c": 1e-4,
+                "k_c": 5e-4, "alpha_c": 5e-3,
+            },
+        )
+        # Synthetic Mode-1: HP was overdriving (k_c=0.020 actual,
+        # k_c_model=0.013) AND room rose 0.2°C.
+        m = ProbeMeasurements(
+            baseline_rate=0.040, probe_rate=0.000,  # HP contribution = 0.04
+            room_temp_start=21.0, room_temp_end=21.2,  # rose 0.2
+            hp_offset_at_baseline=2.0,  # → model_change = 0.013·2 = 0.026
+            hp_offset_during_probe=0.0,
+        )
+        # Simulate the analyze_now path manually
+        pi._last_probe_analysis = pi._compute_probe_analysis(
+            m, t_a_at_analyze=21.2,
+        )
+        assert pi._last_probe_analysis is not None
+        # hp_excess = 0.040 - 0.026 = 0.014 > threshold 0.005 → significant
+        assert pi._last_probe_analysis.hp_excess_significant is True
+        assert pi._last_probe_analysis.room_temp_net_change == pytest.approx(0.2)
+        # Router agrees: arm
+        assert pi._route_probe_action(
+            pi._last_probe_analysis, is_heating=True,
+        ) is True
