@@ -201,6 +201,7 @@ from .probe_classifier import (
     predict_idle_rate_greybox,
     predict_idle_rate_wls,
 )
+from .probe_history import ProbeHistory, ProbeOutcome
 from .regime_probe import ProbeState, RegimeProbe
 from .smith_predictor import SmithPredictor
 from .supplemental_controller import SupplementalController
@@ -536,6 +537,15 @@ class PIController:
         # ``_uncontrollable_entry_latch`` assignment site; cleared
         # after consumption (same pattern as ``_cusum_armed_this_tick``).
         self._probe_latch_arm_this_tick: bool = False
+        # Cross-incident probe outcome history (Probe A, #138).
+        # Each completed probe records its ANALYZE flags; pattern
+        # detection (3-of-5 hp_excess_significant) drives an FF refit
+        # signal exposed via ``ff_refit_recommended``.  Observability-
+        # first: auto-triggering an unscheduled refit on pattern
+        # detection is a follow-up.  Per
+        # [[project-138-phase2-decisions]] §"Across-incident pattern
+        # detection".
+        self._probe_history: ProbeHistory = ProbeHistory()
 
         # Passive boundary estimation: detects HP on/off transition from
         # residual room_rate vs delta.  Always on — works in observe-only.
@@ -2081,6 +2091,26 @@ class PIController:
                 name = coeff_names[i] if i < len(coeff_names) else f"β{i}"
                 drifting.append((i, name, len([s for s in history if s == recent[0]])))
         return drifting
+
+    # ── Probe A diagnostic properties ─────────────────────────────────
+
+    @property
+    def ff_refit_recommended(self) -> bool:
+        """True iff the cross-incident probe pattern signals FF mis-id.
+
+        Per [[project-138-phase2-decisions]] §"Across-incident pattern
+        detection": 3-of-5 hp_excess_significant probes → strong
+        evidence of persistent FF mis-id, warrants an unscheduled
+        batch WLS refit.  This property is observability-only in this
+        commit — automatic refit triggering (overriding the 12h
+        cadence) is a follow-up.  Consumers today: debug bundles,
+        diagnostic attributes, optional HA Repairs (when wired)."""
+        return self._probe_history.hp_excess_pattern()
+
+    @property
+    def probe_history_size(self) -> int:
+        """Count of completed probes recorded (≤ ProbeHistory max_size)."""
+        return len(self._probe_history)
 
     # ── Buffer / batch sensor properties ──────────────────────────────
 
@@ -6443,11 +6473,31 @@ class PIController:
             # the analysis is non-None (need k_c-anchored signals to
             # interpret) and routing says arm.  The existing latch OR
             # picks up _probe_latch_arm_this_tick below.
+            probe_armed_this = False
             if self._last_probe_analysis is not None:
                 if self._route_probe_action(
                     self._last_probe_analysis, is_heating,
                 ):
                     self._probe_latch_arm_this_tick = True
+                    probe_armed_this = True
+                # Record outcome for cross-incident pattern detection.
+                # Per-probe ProbeOutcome carries the load-bearing flags;
+                # 3-of-5 hp_excess_significant fires the FF refit signal
+                # (consumed via the ff_refit_recommended property).
+                self._probe_history.record(ProbeOutcome(
+                    timestamp_mono=now_mono,
+                    hp_excess=self._last_probe_analysis.hp_excess,
+                    hp_excess_significant=(
+                        self._last_probe_analysis.hp_excess_significant
+                    ),
+                    room_temp_net_change=(
+                        self._last_probe_analysis.room_temp_net_change
+                    ),
+                    non_hp_excess_significant=(
+                        self._last_probe_analysis.non_hp_excess_significant
+                    ),
+                    latched=probe_armed_this,
+                ))
 
         # Boundary estimator Layer 2: track room_rate after setpoint changes
         self._boundary_estimator.tick(

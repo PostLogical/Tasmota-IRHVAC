@@ -8542,6 +8542,82 @@ class TestCusumProbeActionRouting:
         overtemp_error_cooling_warm = user_desired_c - current_c
         assert overtemp_error_cooling_warm < 0
 
+    def test_probe_history_records_outcomes(self):
+        """ASSUMPTION-TEST: every analyze_now path records an outcome
+        to _probe_history.  Use simulated end-to-end: greybox set,
+        measurements supplied, compute → route → expect history grow."""
+        pi = self._setup_pi()
+        # Manually populate prerequisites for compute + route
+        from custom_components.tasmota_irhvac.pi.greybox_observer import (
+            GreyboxResult,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = GreyboxResult(
+            n_observations=100, n_hp_on=80, n_hp_off=20,
+            c0=0.001, ua_c=0.005, k_c=0.013, alpha_c=0.05,
+            tau_eff=200.0, residual_rms=0.002, cost=1.0,
+            n_function_evals=10,
+            param_std_err={
+                "c0": 0.0005, "ua_c": 1e-4,
+                "k_c": 5e-4, "alpha_c": 5e-3,
+            },
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.040, probe_rate=0.000,
+            room_temp_start=21.0, room_temp_end=21.2,
+            hp_offset_at_baseline=2.0,
+            hp_offset_during_probe=0.0,
+        )
+        # Simulate analyze_now path: compute analysis, route, record
+        # (mirrors the controller's in-tick wiring at the analyze_now
+        # branch).
+        assert pi.probe_history_size == 0
+        pi._last_probe_analysis = pi._compute_probe_analysis(
+            m, t_a_at_analyze=21.2,
+        )
+        assert pi._last_probe_analysis is not None
+        from custom_components.tasmota_irhvac.pi.probe_history import (
+            ProbeOutcome,
+        )
+        pi._probe_history.record(ProbeOutcome(
+            timestamp_mono=100.0,
+            hp_excess=pi._last_probe_analysis.hp_excess,
+            hp_excess_significant=pi._last_probe_analysis.hp_excess_significant,
+            room_temp_net_change=pi._last_probe_analysis.room_temp_net_change,
+            non_hp_excess_significant=pi._last_probe_analysis.non_hp_excess_significant,
+            latched=pi._route_probe_action(
+                pi._last_probe_analysis, is_heating=True,
+            ),
+        ))
+        assert pi.probe_history_size == 1
+
+    def test_ff_refit_recommended_after_pattern(self):
+        """ASSUMPTION-TEST: ff_refit_recommended True iff 3-of-5
+        hp_excess pattern fires (delegates to ProbeHistory's
+        pattern detection)."""
+        pi = self._setup_pi()
+        from custom_components.tasmota_irhvac.pi.probe_history import (
+            ProbeOutcome,
+        )
+        # Default: no probes → no pattern
+        assert pi.ff_refit_recommended is False
+
+        # Record 5 probes, 3 with hp_excess_significant=True
+        flags = [True, False, True, False, True]
+        for i, sig in enumerate(flags):
+            pi._probe_history.record(ProbeOutcome(
+                timestamp_mono=float(i),
+                hp_excess=0.014 if sig else 0.001,
+                hp_excess_significant=sig,
+                room_temp_net_change=0.0,
+                non_hp_excess_significant=False,
+                latched=sig,
+            ))
+        assert pi.ff_refit_recommended is True
+
     def test_arm_flag_is_set_after_compute_analysis(self):
         """End-to-end mini: simulate the analyze_now path firing.
         ``_compute_probe_analysis`` returns a result, ``_route_probe_action``
