@@ -8235,28 +8235,49 @@ class TestCusumProbeSafetyCheck:
         )
         return pi
 
-    def test_returns_none_when_no_greybox(self):
-        """ASSUMPTION-TEST: without a greybox fit, the safety check
-        can't project the room drop reliably → return None (don't
-        probe).  WLS rate β_hp_offset is NOT used as fallback here
-        (conservative; analysis can use it, safety can't)."""
+    def test_falls_back_to_1c_when_no_greybox(self):
+        """ASSUMPTION-TEST: without a greybox fit, fall back to 1°C
+        reduction (intrinsically safe per residential thermal time
+        constants).  Per Forssell-Ljung framing (lit-pass memo):
+        probe DEPOSIT is load-bearing for getting greybox to
+        converge; refusing pre-convergence creates a chicken-and-egg
+        trap.  1°C is comparable to a manual user nudge."""
         config = make_pi_config()
         config["pi_cusum_probe_enabled"] = True
         entity = FakePIEntity(config)
         pi = entity._pi
         pi._inputs.outdoor_temp = 5.0
         pi._last_greybox_result = None
+        pi._hp_setpoint = 22.0
         result = pi._select_probe_target_setpoint(
             current_c=21.0, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
-        assert result is None
+        # Heating + 1°C reduction = 22 - 1 = 21
+        assert result == 21
 
-    def test_returns_none_when_no_outdoor_temp(self):
+    def test_falls_back_to_1c_when_no_outdoor_temp(self):
         pi = self._setup_pi()
         pi._inputs.outdoor_temp = None
+        pi._hp_setpoint = 22.0
         result = pi._select_probe_target_setpoint(
             current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
+        )
+        assert result == 21
+
+    def test_returns_none_when_room_already_past_comfort_floor(self):
+        """ASSUMPTION-TEST: refusing the probe is correct ONLY when
+        the room is already past the comfort floor (genuine undertemp
+        in heating / overcool in cooling).  Adding cooling-direction
+        probe to an already-cold room makes it worse — no deposit
+        value justifies that."""
+        pi = self._setup_pi()
+        pi._hp_setpoint = 23.0
+        # comfort_band default 1.0 → comfort_floor = desired - 1 = 20
+        # current_c = 19.5 is BELOW floor.
+        result = pi._select_probe_target_setpoint(
+            current_c=19.5, is_heating=True,
             desired_c=21.0, probe_duration_s=480.0,
         )
         assert result is None
@@ -8283,28 +8304,26 @@ class TestCusumProbeSafetyCheck:
         # Should pick full HP-off (= min_temp_c) — mildest case
         assert result == int(pi._min_temp_c)
 
-    def test_returns_none_when_all_candidates_unsafe(self):
-        """ASSUMPTION-TEST: when outdoor is very cold AND room is at
-        desired (close to comfort floor), even a 1°C reduction crashes
-        comfort → return None."""
-        # Set up extreme cold + tight comfort band so even 1°C reduction
-        # over 8 min crashes the room past desired - comfort_band.
+    def test_falls_back_to_1c_when_all_predictor_candidates_unsafe(self):
+        """ASSUMPTION-TEST: when predictor-based safety check rejects
+        every candidate (very cold + tight comfort band), fall back
+        to 1°C reduction (intrinsically safe per thermal physics)
+        rather than refuse the probe entirely.  Deposit-load-bearing
+        per Forssell-Ljung — refusing wastes a learning opportunity."""
         pi = self._setup_pi(
-            ua_c=0.05,   # strong envelope coupling (lots of drain)
-            k_c=0.05,    # strong HP gain — 1°C reduction is meaningful
-            outdoor_temp=-20.0,  # super cold
-            comfort_band=0.1,    # tight band
+            ua_c=0.05, k_c=0.05,
+            outdoor_temp=-20.0,
+            comfort_band=0.1,
         )
         pi._hp_setpoint = 23.0
         result = pi._select_probe_target_setpoint(
-            current_c=21.0,  # at desired
-            is_heating=True,
-            desired_c=21.0,
-            probe_duration_s=480.0,
+            current_c=21.0, is_heating=True,
+            desired_c=21.0, probe_duration_s=480.0,
         )
-        # All candidates (full off, -2°C, -1°C) project a drop past
-        # the 0.1°C comfort band → None.
-        assert result is None
+        # Predictor rejects all candidates → fallback to 1°C reduction
+        # = 23 - 1 = 22 (not None).  Room (21.0) is above the
+        # comfort floor (21.0 - 0.1 = 20.9), so probe is allowed.
+        assert result == 22
 
     def test_prefers_larger_reduction_when_safe(self):
         """ASSUMPTION-TEST: when multiple reductions are safe, prefer
@@ -8344,24 +8363,20 @@ class TestCusumProbeSafetyCheck:
         # Full HP-off in cooling = max_temp_c
         assert result == int(pi._max_temp_c)
 
-    def test_alarm_drops_when_safety_refuses(self):
-        """End-to-end: with safety predicate refusing all candidates,
-        the alarm shouldn't fire the probe."""
-        pi = self._setup_pi(
-            ua_c=0.05, k_c=0.05, outdoor_temp=-20.0,
-            comfort_band=0.1,
-        )
+    def test_alarm_drops_only_when_room_already_past_floor(self):
+        """End-to-end: the alarm is DROPPED (probe doesn't fire) only
+        when the room is already past the comfort floor.  When merely
+        unsafe predictions exist but room is above floor, we fall
+        back to 1°C — deposit-load-bearing per the lit pass."""
+        pi = self._setup_pi(comfort_band=1.0)
         pi._hp_setpoint = 23.0
-        # Direct test of the helper — the wiring uses it the same way.
+        # current_c = 19 = desired - 2 → BELOW floor (20 = desired - 1).
         result = pi._select_probe_target_setpoint(
-            current_c=21.0, is_heating=True,
+            current_c=19.0, is_heating=True,
             desired_c=21.0,
             probe_duration_s=pi._cusum_probe.probe_duration_s,
         )
         assert result is None
-        # Confirm the in-tick wiring would have set probe_target_setpoint=None
-        # and dropped the alarm.  (We don't drive the full tick here;
-        # the helper return-value contract is the integration point.)
 
 
 class TestCusumProbeActionRouting:

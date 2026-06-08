@@ -2811,40 +2811,69 @@ class PIController:
     ) -> int | None:
         """Pre-probe safety check + setpoint sizing.
 
-        Picks the **largest** safe HP setpoint reduction for a CUSUM
-        probe.  Candidates in priority order: full HP-off, 2°C reduction,
-        1°C reduction.  Larger reduction = better signal SNR (see
-        [[project-138-phase2-decisions]] §"Probe sizing"), so prefer
-        the largest the safety predicate accepts.
+        Picks an HP setpoint reduction for a CUSUM probe.  Two paths:
 
-        Safety predicate: projected room temp at probe end (using the
-        greybox idle-rate prediction at the candidate hp_offset, times
-        probe duration) must stay within ``desired ± comfort_band``.
-        Heating: room must stay above ``desired − comfort_band``.
-        Cooling: room must stay below ``desired + comfort_band``.
+        **With predictors available** (greybox fit + outdoor temp):
+        try candidates in priority order — full HP-off, 2°C reduction,
+        1°C reduction — and return the largest the safety predicate
+        accepts.  Larger reduction = better signal SNR (see
+        [[project-138-phase2-decisions]] §"Probe sizing").
 
-        Returns the chosen setpoint (int), or **None** if even 1°C
-        reduction would crash comfort — in which case the caller MUST
-        drop the CUSUM alarm and not fire the probe.
+        **Without predictors**: fall back to 1°C reduction.  Per the
+        lit-pass framing ([[project-138-lit-pass-2026-06-06]]:
+        Forssell-Ljung "switching regulators"), the probe's LOAD-
+        BEARING contribution is the open-loop observation deposit
+        that enables greybox convergence.  Pre-convergence is when
+        deposits matter MOST — refusing the probe entirely without a
+        predictor creates a chicken-and-egg trap.  1°C reduction for
+        8 min is intrinsically low-risk (residential thermal time
+        constants of 15-30 min cap the drop at ~0.5°C even at
+        extreme outdoor temps), comparable to a manual user nudge.
 
-        Returns None also when no greybox fit is available (without a
-        physics-grounded predictor, the safety projection is
-        unreliable; conservative default = don't probe).  WLS rate
-        β_hp_offset is NOT used as fallback here even though it is in
-        ``_compute_probe_analysis`` — analysis vs safety have different
-        risk profiles: analysis-time errors are bounded (misclassified
-        verdict, observation still deposits), while safety-time errors
-        mean comfort crashes.  Stay conservative.
+        Safety predicate (when predictors available): projected room
+        temp at probe end (greybox idle-rate prediction at the
+        candidate hp_offset, times probe duration) must stay within
+        ``desired ± comfort_band``.  Heating: room must stay above
+        ``desired − comfort_band``.  Cooling: room must stay below
+        ``desired + comfort_band``.
+
+        Returns the chosen setpoint (int), or **None** only when the
+        room is ALREADY past the comfort floor (genuine undertemp /
+        overcool state — probe direction would worsen comfort).
+        Mirrors the trigger's overtemp-direction gate at a stricter
+        level: there we refuse on wrong-side-of-desired; here on
+        outside-the-comfort-band.
         """
-        if self._last_greybox_result is None:
-            return None
-        if self._inputs.outdoor_temp is None:
-            return None
-
+        # Hard refuse: room already past the comfort floor.  Any HP
+        # reduction makes it worse.  Trigger's overtemp_error > 0
+        # gate refuses room < desired in heating; this refuses room
+        # < desired - comfort_band (a deeper margin).
         if is_heating:
             comfort_floor = desired_c - self._cusum_probe_comfort_band
+            if current_c < comfort_floor:
+                return None
         else:
             comfort_floor = desired_c + self._cusum_probe_comfort_band
+            if current_c > comfort_floor:
+                return None
+
+        current_setpoint = int(round(self._hp_setpoint))
+
+        # Conservative fallback: pick the 1°C reduction (intrinsically
+        # safe) when no predictor is available to project the drop.
+        # See Forssell-Ljung framing in the docstring.
+        if (
+            self._last_greybox_result is None
+            or self._inputs.outdoor_temp is None
+        ):
+            if is_heating:
+                fallback = current_setpoint - 1
+            else:
+                fallback = current_setpoint + 1
+            # Honor the actuator's hard bounds.
+            if not (self._min_temp_c <= fallback <= self._max_temp_c):
+                return None
+            return fallback
 
         raw_readings = self._inputs.build_raw_readings()
         from .greybox_observer import find_solar_entity
@@ -2854,7 +2883,6 @@ class PIController:
             if solar_entity is not None else 0.0
         )
 
-        current_setpoint = int(round(self._hp_setpoint))
         # Priority order: most aggressive (full off) → least (1°C).
         if is_heating:
             candidates_signed = [
@@ -2896,7 +2924,18 @@ class PIController:
             if safe:
                 return candidate
 
-        return None
+        # All predictor-based candidates failed safety.  Fall back to
+        # the conservative 1°C reduction (intrinsically safe per
+        # residential thermal physics, same as the no-predictor
+        # fallback above).  Refuse only if even that's outside the
+        # actuator's range.
+        if is_heating:
+            fallback = current_setpoint - 1
+        else:
+            fallback = current_setpoint + 1
+        if not (self._min_temp_c <= fallback <= self._max_temp_c):
+            return None
+        return fallback
 
     def _compute_probe_analysis(
         self,
