@@ -1948,6 +1948,37 @@ class BatchResult:
     Empty when ``detect_lag=False`` or when no model inputs are configured.
     """
 
+    # ── Rate-regression predictor (Probe A triangulation) ──────────────
+    # Parallel WLS regressing finite-diff ``room_rate`` directly on
+    # ``[intercept, outdoor_delta, hp_offset, *model_inputs, sin_hour,
+    # cos_hour]``.  Used at probe ANALYZE time alongside the greybox 2R2C
+    # prediction to triangulate ``expected_idle_rate`` (design plan
+    # `modular-cuddling-duckling.md` Phase 2 "Idle-rate prediction source").
+    # Populated by ``weighted_least_squares_rate``; absent (empty/zero) when
+    # the rate fit was not run or returned None.
+    beta_rate: list[float] = field(default_factory=list)
+    """Rate-regression coefficient vector. Empty when rate fit not run.
+
+    Layout: ``[intercept, outdoor_delta, hp_offset, *model_input_inputs,
+    sin_hour, cos_hour]``.  hp_offset (index 2) is the NEW feature absent
+    from the setpoint-target ``beta_batch``; at probe time evaluation
+    sets it to 0 to predict the idle (HP-off) room rate."""
+
+    beta_rate_std_err: list[float] = field(default_factory=list)
+    """Per-coefficient standard error parallel to ``beta_rate``.  Sum of
+    term-wise variances at the probe feature vector gives the predictor
+    confidence used by the triangulation DEFER gate."""
+
+    n_rate_eligible: int = 0
+    """Observations admitted into the rate regression (HP-active + HP-off
+    combined).  Compare with ``n_rate_hp_off`` for the bootstrap guard."""
+
+    n_rate_hp_off: int = 0
+    """HP-off observations included in the rate regression.  At least one
+    HP-off observation is required for hp_offset to vary; ~10+ recommended
+    before trusting the predictor (extrapolation to hp_offset=0 is
+    unreliable below that — caller's DEFER bootstrap guard)."""
+
 
 def _weighted_variance(values: list[float], weights: list[float]) -> float:
     """Compute weighted variance of a feature column."""
@@ -2779,6 +2810,351 @@ def weighted_least_squares(
         feature_vif=vif,
         detected_tau=detected_tau,
         detected_tau_diagnostics=detected_tau_diagnostics,
+    )
+
+
+# ── Rate-regression predictor (Probe A triangulation) ─────────────────────
+#
+# Parallel WLS regressing finite-diff ``room_rate`` directly on
+# ``[intercept, outdoor_delta, hp_offset, *model_inputs, sin_hour, cos_hour]``.
+#
+# Differences from the setpoint-target regression at
+# ``weighted_least_squares``:
+#   - Target is ``obs.room_rate`` (already-finite-differenced room temp), not
+#     ``hp_setpoint − current_c``.
+#   - Outdoor_delta uses ``T_out − T_a`` with T_a = current_c (matches the
+#     greybox 2R2C parameterization, NOT the setpoint-target closed-loop ID
+#     convention which uses the regressor reference).  The probe ANALYZE
+#     classifier compares the two predictors' coefficients on the same
+#     physical features so they must align.
+#   - Adds explicit ``hp_offset`` feature so HP contribution is partitioned
+#     from outdoor/solar/time-of-day; at probe time evaluation sets
+#     hp_offset=0 to predict the idle (HP-off) room rate.
+#   - Accepts BOTH HP-active and HP-off observations.  Today's setpoint-
+#     target path rejects HP-off via the pi_controller admission gate
+#     (``hp_observation_usable``); the rate path is the WLS-side leg of the
+#     plumbing that lets probe-origin observations be ingested for hp_offset
+#     identifiability.  Bootstrap: caller (probe ANALYZE) must DEFER when
+#     ``n_rate_hp_off`` is below the trust threshold (extrapolation to
+#     hp_offset=0 is unreliable when only HP-active observations
+#     contributed).
+#   - Uniform per-observation weights (no equilibrium downweighting).  The
+#     setpoint-target regression downweights high room_rate observations
+#     because non-equilibrium hp_offset doesn't represent the steady-state
+#     value the regression learns; the rate regression's TARGET is room_rate
+#     itself, so high-rate observations are full-information samples of the
+#     function being learned.
+
+
+def _classify_hp_off(obs: Observation) -> bool:
+    """HP is not contributing during this observation.
+
+    Mirrors the greybox 2R2C classification at
+    ``greybox_observer.py:_LIT_PRIOR_MEAN``-area buffer prep: HP is off
+    when explicitly clamped no_output, when ``hp_setpoint`` is absent
+    (passive-only observation), or when the cal_midpoint-based estimator
+    deems contribution uncertain.  Used to drive the ``hp_offset`` feature
+    to 0 (vs ``hp_setpoint − current_c`` when HP is contributing) so the
+    regression can identify ``β_hp_offset`` separately from the other
+    coefficients.
+    """
+    return (
+        obs.clamped_reason == "no_output"
+        or obs.hp_setpoint is None
+        or obs.hp_contribution_uncertain
+    )
+
+
+def _rate_observation_eligible(obs: Observation) -> bool:
+    """Admission filter for the room-rate WLS.
+
+    Accepts HP-off observations (clamped_reason="no_output" passes), unlike
+    the setpoint-target path.  Excludes saturation-clamped observations
+    (saturated_low / saturated_high) where actuator output didn't track
+    the controller's demand — these are model-mismatch samples for any
+    regression, rate or setpoint.  Requires ``outdoor_temp_c`` for the
+    outdoor_delta feature and a finite ``room_rate`` for the target.
+    """
+    if obs.outdoor_temp_c is None:
+        return False
+    if not math.isfinite(obs.room_rate):
+        return False
+    if obs.clamped and obs.clamped_reason not in ("", "no_output"):
+        return False
+    return True
+
+
+def weighted_least_squares_rate(
+    observations: list[Observation],
+    feature_order: list[str],
+    model_inputs: list[dict[str, Any]] | None = None,
+    min_observations: int = 20,
+    min_feature_variance: float = MIN_FEATURE_VARIANCE,
+    outlier_sigma: float = 3.0,
+) -> BatchResult | None:
+    """Run weighted least squares regressing ``room_rate`` on physical features.
+
+    Used by the Probe A triangulation predictor (see
+    ``modular-cuddling-duckling.md`` Phase 2 "Idle-rate prediction source"):
+    at probe ANALYZE time the caller evaluates
+    ``β_rate · [1, outdoor_delta_probe, 0, solar_probe, sin_h, cos_h]`` to
+    predict the idle (HP-off) room rate and compares to the observed rate.
+
+    ``feature_order`` MUST be the rate-regression layout
+    ``["intercept", "outdoor_delta", "hp_offset", *input_names, "sin_hour",
+    "cos_hour"]`` — distinct from the setpoint-target feature order (no
+    ``hp_offset`` slot).  Misordering yields a wrong coefficient mapping
+    and a wrong probe-time prediction.
+
+    Returns a ``BatchResult`` with the rate-specific fields populated
+    (``beta_rate``, ``beta_rate_std_err``, ``n_rate_eligible``,
+    ``n_rate_hp_off``) and the setpoint-target fields empty.  Returns None
+    when fewer than ``min_observations`` admissible observations exist or
+    the joint solve degenerates.
+    """
+    eligible = [o for o in observations if _rate_observation_eligible(o)]
+    if len(eligible) < min_observations:
+        return None
+
+    n_features = len(feature_order)
+    if n_features < 3:
+        return None
+    try:
+        intercept_idx = feature_order.index("intercept")
+        od_idx = feature_order.index("outdoor_delta")
+        hp_idx = feature_order.index("hp_offset")
+    except ValueError:
+        return None
+
+    m_inputs = model_inputs or []
+    input_names = [m.get("name", m.get("entity_id", "")) for m in m_inputs]
+    input_feature_indices: list[int] = []
+    for name in input_names:
+        try:
+            input_feature_indices.append(feature_order.index(name))
+        except ValueError:  # pragma: no cover — caller misconfiguration
+            return None
+    sin_idx = feature_order.index("sin_hour") if "sin_hour" in feature_order else -1
+    cos_idx = feature_order.index("cos_hour") if "cos_hour" in feature_order else -1
+
+    # Build design matrix + target vector
+    X_rows: list[list[float]] = []
+    y_vals: list[float] = []
+    obs_kept: list[Observation] = []
+    n_hp_off = 0
+    for o in eligible:
+        row = [0.0] * n_features
+        row[intercept_idx] = 1.0
+        # T_out - T_a (T_a = current room temp) — matches the greybox 2R2C
+        # parameterization, not the setpoint-target closed-loop convention.
+        row[od_idx] = o.outdoor_temp_c - o.current_c  # type: ignore[operator]  # filtered not-None
+        if _classify_hp_off(o):
+            row[hp_idx] = 0.0
+            n_hp_off += 1
+        else:
+            assert o.hp_setpoint is not None  # ensured by _classify_hp_off
+            row[hp_idx] = o.hp_setpoint - o.current_c
+
+        # Model-input features (e.g. solar): require the entity reading.
+        # Skip the observation entirely if any required input is missing
+        # — the rate model partitions room_rate into per-feature
+        # contributions, and a missing input would let that contribution
+        # leak into other coefficients.
+        ok = True
+        for feat_idx, m_input in enumerate(m_inputs):
+            entity_id = m_input.get("entity_id", "")
+            if not entity_id or entity_id not in o.raw_readings:
+                ok = False
+                break
+            val = o.raw_readings[entity_id]
+            if m_input.get("delta_from_room"):
+                val = val - o.current_c
+            row[input_feature_indices[feat_idx]] = val
+        if not ok:
+            continue
+
+        if sin_idx >= 0 or cos_idx >= 0:
+            s, c = tod_features(o.wall_time)
+            if sin_idx >= 0:
+                row[sin_idx] = s
+            if cos_idx >= 0:
+                row[cos_idx] = c
+
+        X_rows.append(row)
+        y_vals.append(o.room_rate)
+        obs_kept.append(o)
+
+    m = len(X_rows)
+    if m < min_observations:
+        return None
+
+    # Column normalization — same machinery as the setpoint-target solver
+    # uses to keep X'WX well-conditioned across vastly different feature
+    # scales (outdoor_delta ~10°C vs solar W/m²).
+    col_scales = [1.0] * n_features
+    for j in range(n_features):
+        if j == intercept_idx:
+            continue
+        col = [X_rows[k][j] for k in range(m)]
+        mean_j = sum(col) / m
+        var_j = sum((c - mean_j) ** 2 for c in col) / m
+        col_scales[j] = math.sqrt(var_j) if var_j > min_feature_variance else 1.0
+
+    weights = [1.0] * m  # uniform — see module-level rationale
+    ridge = 1e-6
+
+    if _NUMPY_AVAILABLE:
+        X = np.asarray(X_rows, dtype=float)
+        cs = np.asarray(col_scales, dtype=float)
+        w_arr = np.asarray(weights, dtype=float)
+        y_arr = np.asarray(y_vals, dtype=float)
+        X_norm = X / cs
+        Xw = X_norm * w_arr[:, None]
+        XtWX_arr = X_norm.T @ Xw
+        XtWy_arr = X_norm.T @ (w_arr * y_arr)
+        np.fill_diagonal(XtWX_arr, np.diag(XtWX_arr) + ridge)
+        XtWX = XtWX_arr.tolist()
+        XtWy = XtWy_arr.tolist()
+    else:
+        XtWX = [[0.0] * n_features for _ in range(n_features)]
+        XtWy = [0.0] * n_features
+        for k in range(m):
+            for i in range(n_features):
+                xi = X_rows[k][i] / col_scales[i]
+                XtWy[i] += xi * weights[k] * y_vals[k]
+                for j in range(n_features):
+                    xj = X_rows[k][j] / col_scales[j]
+                    XtWX[i][j] += xi * weights[k] * xj
+        for i in range(n_features):
+            XtWX[i][i] += ridge
+
+    beta_norm = _solve_symmetric(XtWX, XtWy, n_features)
+    if beta_norm is None:
+        return None
+    beta = [beta_norm[i] / col_scales[i] for i in range(n_features)]
+
+    # Residuals + classical std_err.
+    if _NUMPY_AVAILABLE:
+        X_arr = np.asarray(X_rows, dtype=float)
+        beta_arr = np.asarray(beta, dtype=float)
+        resid_arr = np.asarray(y_vals, dtype=float) - X_arr @ beta_arr
+        residuals = resid_arr.tolist()
+        rms_sq = float((resid_arr @ resid_arr) / max(1, m - n_features))
+    else:
+        residuals = [
+            y_vals[k] - sum(beta[i] * X_rows[k][i] for i in range(n_features))
+            for k in range(m)
+        ]
+        rss = sum(r * r for r in residuals)
+        rms_sq = rss / max(1, m - n_features)
+    rms = math.sqrt(rms_sq) if rms_sq > 0 else 0.0
+
+    # Outlier exclusion (3σ rule, same as setpoint-target).  Re-solve
+    # when any observation is dropped — re-fitting on the cleaned set
+    # gives the correct coefficients and std_err.
+    n_excluded = 0
+    if outlier_sigma > 0 and rms > 0 and m > min_observations + 5:
+        threshold = outlier_sigma * rms
+        keep_idx = [k for k in range(m) if abs(residuals[k]) <= threshold]
+        n_excluded = m - len(keep_idx)
+        if n_excluded > 0 and len(keep_idx) >= min_observations:
+            X_rows = [X_rows[k] for k in keep_idx]
+            y_vals = [y_vals[k] for k in keep_idx]
+            obs_kept = [obs_kept[k] for k in keep_idx]
+            n_hp_off = sum(1 for o in obs_kept if _classify_hp_off(o))
+            m = len(keep_idx)
+            weights = [1.0] * m
+
+            if _NUMPY_AVAILABLE:
+                X = np.asarray(X_rows, dtype=float)
+                cs = np.asarray(col_scales, dtype=float)
+                w_arr = np.asarray(weights, dtype=float)
+                y_arr = np.asarray(y_vals, dtype=float)
+                X_norm = X / cs
+                Xw = X_norm * w_arr[:, None]
+                XtWX_arr = X_norm.T @ Xw
+                XtWy_arr = X_norm.T @ (w_arr * y_arr)
+                np.fill_diagonal(XtWX_arr, np.diag(XtWX_arr) + ridge)
+                XtWX = XtWX_arr.tolist()
+                XtWy = XtWy_arr.tolist()
+            else:
+                XtWX = [[0.0] * n_features for _ in range(n_features)]
+                XtWy = [0.0] * n_features
+                for k in range(m):
+                    for i in range(n_features):
+                        xi = X_rows[k][i] / col_scales[i]
+                        XtWy[i] += xi * weights[k] * y_vals[k]
+                        for j in range(n_features):
+                            xj = X_rows[k][j] / col_scales[j]
+                            XtWX[i][j] += xi * weights[k] * xj
+                for i in range(n_features):
+                    XtWX[i][i] += ridge
+
+            beta_norm = _solve_symmetric(XtWX, XtWy, n_features)
+            if beta_norm is None:  # pragma: no cover — re-solve on cleaned data should not degenerate
+                return None
+            beta = [beta_norm[i] / col_scales[i] for i in range(n_features)]
+            if _NUMPY_AVAILABLE:
+                X_arr = np.asarray(X_rows, dtype=float)
+                beta_arr = np.asarray(beta, dtype=float)
+                resid_arr = np.asarray(y_vals, dtype=float) - X_arr @ beta_arr
+                residuals = resid_arr.tolist()
+                rms_sq = float((resid_arr @ resid_arr) / max(1, m - n_features))
+            else:
+                residuals = [
+                    y_vals[k] - sum(beta[i] * X_rows[k][i] for i in range(n_features))
+                    for k in range(m)
+                ]
+                rms_sq = sum(r * r for r in residuals) / max(1, m - n_features)
+            rms = math.sqrt(rms_sq) if rms_sq > 0 else 0.0
+
+    # Standard errors: classical (X'WX)⁻¹·σ² baseline + HAC sandwich for
+    # autocorrelation robustness (mirrors the setpoint-target path).
+    std_err = [float("inf")] * n_features
+    cov_diag = _diagonal_of_inverse(XtWX, n_features)
+    if cov_diag is not None:  # pragma: no branch — ridge-regularized XtWX is invertible
+        classical_norm = [0.0] * n_features
+        for i in range(n_features):
+            v = rms_sq * max(0.0, cov_diag[i])
+            classical_norm[i] = math.sqrt(v) if v > 0 else 0.0
+
+        dt_min = _estimate_observation_dt_min(obs_kept)
+        bandwidth = _hac_bandwidth(m, dt_min)
+        XtWX_inv = DiversityAwareBuffer._invert_matrix(
+            [row[:] for row in XtWX], n_features,
+        )
+        if XtWX_inv is not None:
+            X_norm_rows = [
+                [X_rows[k][i] / col_scales[i] for i in range(n_features)]
+                for k in range(m)
+            ]
+            meat = _hac_meat_matrix(X_norm_rows, weights, residuals, bandwidth)
+            hac_norm = _hac_std_err_from_sandwich(
+                XtWX_inv, meat,
+                col_scales=[1.0] * n_features,
+                classical_std_err=classical_norm,
+            )
+        else:  # pragma: no cover — XtWX inversion mirrors cov_diag presence
+            hac_norm = classical_norm
+
+        for i in range(n_features):
+            std_err[i] = (
+                hac_norm[i] / col_scales[i] if col_scales[i] > 0 else 0.0
+            )
+
+    return BatchResult(
+        n_total=len(observations),
+        n_eligible=0,
+        n_outliers_excluded=n_excluded,
+        beta_batch=[],
+        beta_current=[],
+        residual_rms=rms,
+        max_coeff_change_pct=0.0,
+        recommend_update=False,
+        beta_rate=beta,
+        beta_rate_std_err=std_err,
+        n_rate_eligible=m,
+        n_rate_hp_off=n_hp_off,
     )
 
 

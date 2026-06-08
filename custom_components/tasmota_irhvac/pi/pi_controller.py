@@ -40,7 +40,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 import math
 
-from .batch_learning import BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, weighted_least_squares, compare_and_report, compute_blended_update
+from .batch_learning import BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
 from .greybox_buffer import GreyboxBuffer
 from .greybox_observer import (
     GreyboxBridgeResult,
@@ -1797,6 +1797,34 @@ class PIController:
             self._evaluate_feature_unlocks(
                 observations, current_phys, rls, is_heating,
             )
+
+        # ── Rate-regression predictor (Probe A triangulation) ───────────
+        # Parallel WLS regressing finite-diff ``room_rate`` directly on
+        # ``[intercept, outdoor_delta, hp_offset, *model_inputs, sin_hour,
+        # cos_hour]``.  Draws from the greybox buffer (single source of
+        # HP-off observations; the WLS buffer above rejects them at
+        # ``hp_observation_usable``) so β_hp_offset gets the variation it
+        # needs to be identified.  Result is merged into the persisted
+        # BatchResult so the probe ANALYZE step (future #138 wiring) reads
+        # one consolidated object.  Rate features use T_out − T_a (current
+        # room temp), matching the greybox 2R2C parameterization — distinct
+        # from the setpoint-target closed-loop convention above.  See
+        # ``modular-cuddling-duckling.md`` Phase 2 "Idle-rate prediction
+        # source" for the triangulation design.
+        rate_feature_order = (
+            self._feature_order[:2] + ["hp_offset"] + self._feature_order[2:]
+        )
+        rate_result = weighted_least_squares_rate(
+            self._greybox_buffer.get_all(),
+            feature_order=rate_feature_order,
+            model_inputs=self._inputs.model_inputs,
+            min_observations=20,
+        )
+        if rate_result is not None:
+            result.beta_rate = rate_result.beta_rate
+            result.beta_rate_std_err = rate_result.beta_rate_std_err
+            result.n_rate_eligible = rate_result.n_rate_eligible
+            result.n_rate_hp_off = rate_result.n_rate_hp_off
 
         self._last_batch_result = result
         self._last_batch_timestamp = self._monotonic()

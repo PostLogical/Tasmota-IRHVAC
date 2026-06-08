@@ -15,8 +15,10 @@ from custom_components.tasmota_irhvac.pi.batch_learning import (
     Observation,
     BatchResult,
     _apply_retrospective_ema,
+    _classify_hp_off,
     _detect_optimal_tau,
     _diagonal_of_inverse,
+    _rate_observation_eligible,
     _weighted_variance,
     analyze_residuals_by_hour,
     build_feature_vector_from_raw,
@@ -24,6 +26,7 @@ from custom_components.tasmota_irhvac.pi.batch_learning import (
     compute_blended_update,
     fuse_batch_greybox,
     weighted_least_squares,
+    weighted_least_squares_rate,
 )
 
 
@@ -4198,3 +4201,602 @@ class TestBatchLearningHACEdgeGuards:
         meat = _hac_meat_matrix(X, weights, residuals, bandwidth=1)
         assert len(meat) == 2
         assert all(len(row) == 2 for row in meat)
+
+
+# ── Rate-regression predictor (Probe A triangulation) ──────────────────────
+#
+# Tests below validate the WLS room-rate predictor used by the Probe A
+# classifier (see modular-cuddling-duckling.md Phase 2 "Idle-rate prediction
+# source").  The regression is independent of the setpoint-target WLS:
+# different target (room_rate vs hp_setpoint−current_c), different feature
+# layout (explicit hp_offset column), different admission (accepts HP-off
+# observations).
+
+
+def _rate_feature_order(input_names: list[str]) -> list[str]:
+    """Feature order for the rate regression.
+
+    Layout matches the design doc: ``[intercept, outdoor_delta, hp_offset,
+    *model_input_names, sin_hour, cos_hour]``.  hp_offset (index 2) is the
+    new column absent from the setpoint-target order.
+    """
+    order = ["intercept", "outdoor_delta", "hp_offset"]
+    order.extend(input_names)
+    order.extend(["sin_hour", "cos_hour"])
+    return order
+
+
+def _rate_obs(
+    *,
+    outdoor_temp_c: float,
+    current_c: float,
+    hp_setpoint: float | None,
+    room_rate: float,
+    wall_time: float | None = None,
+    raw_readings: dict[str, float] | None = None,
+    clamped: bool = False,
+    clamped_reason: str = "",
+    hp_contribution_uncertain: bool = False,
+) -> Observation:
+    """Concise Observation factory tailored to the rate-regression tests.
+
+    Defaults to HP-active (clamped=False, hp_setpoint provided) with no
+    model inputs.  Pass clamped_reason="no_output" or hp_setpoint=None for
+    HP-off probe-style observations.
+    """
+    return Observation(
+        timestamp=0.0,
+        wall_time=wall_time if wall_time is not None else time.time(),
+        hp_setpoint=hp_setpoint,
+        current_c=current_c,
+        desired_c=20.0,
+        outdoor_temp_c=outdoor_temp_c,
+        room_rate=room_rate,
+        raw_readings=raw_readings or {},
+        clamped=clamped,
+        clamped_reason=clamped_reason,
+        hp_contribution_uncertain=hp_contribution_uncertain,
+    )
+
+
+class TestRateObservationAdmission:
+    """Eligibility filter for the rate WLS — distinct from setpoint-target."""
+
+    def test_accepts_hp_off_no_output(self):
+        """HP-off (clamped="no_output") must be admitted — bootstrap depends on it."""
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=-0.01, clamped=True, clamped_reason="no_output",
+        )
+        assert _rate_observation_eligible(obs) is True
+
+    def test_accepts_hp_active(self):
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=0.005,
+        )
+        assert _rate_observation_eligible(obs) is True
+
+    def test_rejects_saturated(self):
+        """Saturation clamps are model-mismatch — actuator didn't track demand."""
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=0.005, clamped=True, clamped_reason="saturated_high",
+        )
+        assert _rate_observation_eligible(obs) is False
+
+    def test_rejects_missing_outdoor(self):
+        obs = Observation(
+            timestamp=0.0, wall_time=time.time(),
+            hp_setpoint=22.0, current_c=20.0, desired_c=20.0,
+            outdoor_temp_c=None, room_rate=0.005,
+        )
+        assert _rate_observation_eligible(obs) is False
+
+    def test_rejects_nan_rate(self):
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=float("nan"),
+        )
+        assert _rate_observation_eligible(obs) is False
+
+
+class TestClassifyHpOff:
+    """hp_offset feature dispatches off this classification — pin its semantics."""
+
+    def test_clamped_no_output_is_off(self):
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=-0.01, clamped=True, clamped_reason="no_output",
+        )
+        assert _classify_hp_off(obs) is True
+
+    def test_none_setpoint_is_off(self):
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=None,
+            room_rate=-0.01,
+        )
+        assert _classify_hp_off(obs) is True
+
+    def test_contribution_uncertain_is_off(self):
+        """Cal_midpoint-based HCU == HP is not meaningfully contributing."""
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=0.0, hp_contribution_uncertain=True,
+        )
+        assert _classify_hp_off(obs) is True
+
+    def test_active_is_on(self):
+        obs = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=0.005,
+        )
+        assert _classify_hp_off(obs) is False
+
+
+class TestWeightedLeastSquaresRate:
+    """End-to-end coefficient recovery on synthetic rate data."""
+
+    @staticmethod
+    def _synthetic_batch(
+        n_active: int,
+        n_off: int,
+        *,
+        c0: float,
+        ua_c: float,
+        k_c: float,
+        alpha_solar: float = 0.0,
+        solar_entity: str | None = None,
+        noise_std: float = 0.0,
+        seed: int = 0,
+    ) -> list[Observation]:
+        """Generate observations from
+        ``rate = c0 + ua_c·(T_out − T_a) + k_c·hp_offset + α·solar`` plus noise.
+
+        HP-active observations vary outdoor_delta and hp_offset (so β_hp_offset
+        is identifiable); HP-off observations clamp hp_offset to 0 at varying
+        outdoor_delta.
+        """
+        import random
+        rng = random.Random(seed)
+        obs: list[Observation] = []
+        # HP-active: hp_setpoint − current_c varies in [1, 4]
+        for i in range(n_active):
+            current_c = 20.0
+            outdoor_temp_c = 5.0 + (i % 20)  # 5..24 — span outdoor_delta
+            hp_offset = 1.0 + (i % 4)        # 1..4 — span hp_offset
+            hp_setpoint = current_c + hp_offset
+            solar_val = float(i % 10) * 100.0  # 0..900
+            true_rate = (
+                c0
+                + ua_c * (outdoor_temp_c - current_c)
+                + k_c * hp_offset
+                + alpha_solar * solar_val
+                + (rng.gauss(0, noise_std) if noise_std > 0 else 0.0)
+            )
+            raw: dict[str, float] = {}
+            if solar_entity is not None:
+                raw[solar_entity] = solar_val
+            obs.append(_rate_obs(
+                outdoor_temp_c=outdoor_temp_c, current_c=current_c,
+                hp_setpoint=hp_setpoint, room_rate=true_rate,
+                wall_time=_spread_wall_time(i),
+                raw_readings=raw,
+            ))
+        # HP-off: hp_offset = 0 by classification; rate driven by environment.
+        for j in range(n_off):
+            current_c = 20.0
+            outdoor_temp_c = 5.0 + (j % 20)
+            solar_val = float(j % 10) * 100.0
+            true_rate = (
+                c0
+                + ua_c * (outdoor_temp_c - current_c)
+                + alpha_solar * solar_val
+                + (rng.gauss(0, noise_std) if noise_std > 0 else 0.0)
+            )
+            raw: dict[str, float] = {}
+            if solar_entity is not None:
+                raw[solar_entity] = solar_val
+            obs.append(_rate_obs(
+                outdoor_temp_c=outdoor_temp_c, current_c=current_c,
+                hp_setpoint=current_c + 2.0,  # setpoint present but HP forced off
+                room_rate=true_rate,
+                wall_time=_spread_wall_time(n_active + j),
+                clamped=True, clamped_reason="no_output",
+                raw_readings=raw,
+            ))
+        return obs
+
+    def test_recovers_kc_with_mixed_hp_active_and_off(self):
+        """β_hp_offset (k_c) is only identifiable when hp_offset varies — needs HP-off."""
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert result.n_rate_eligible == 60
+        assert result.n_rate_hp_off == 20
+        # Layout: [intercept, outdoor_delta, hp_offset, sin, cos]
+        assert abs(result.beta_rate[0] - 0.0) < 0.001     # c0
+        assert abs(result.beta_rate[1] - (-0.001)) < 1e-4 # ua_c
+        assert abs(result.beta_rate[2] - 0.005) < 1e-4   # k_c
+
+    def test_recovers_solar_with_model_input(self):
+        """α_solar from raw_readings — model_input plumbing matches setpoint-target."""
+        solar_entity = "sensor.test_solar"
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+            alpha_solar=2e-5, solar_entity=solar_entity,
+        )
+        result = weighted_least_squares_rate(
+            obs,
+            feature_order=_rate_feature_order(["solar"]),
+            model_inputs=[{"entity_id": solar_entity, "name": "solar"}],
+            min_observations=20,
+        )
+        assert result is not None
+        # Layout: [intercept, outdoor_delta, hp_offset, solar, sin, cos]
+        assert abs(result.beta_rate[3] - 2e-5) < 5e-6  # α_solar
+
+    def test_bootstrap_no_hp_off_observations(self):
+        """With zero HP-off obs the fit still returns — caller's DEFER guard
+        is responsible for refusing to USE the predictor.  We just count."""
+        obs = self._synthetic_batch(
+            n_active=40, n_off=0,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        # The fit may succeed (n_active alone provides hp_offset variation
+        # since hp_setpoint − current_c varies in [1, 4]).  What MATTERS for
+        # the bootstrap guard is the count.
+        assert result is not None
+        assert result.n_rate_hp_off == 0
+        assert result.n_rate_eligible == 40
+
+    def test_returns_none_below_min_observations(self):
+        obs = self._synthetic_batch(
+            n_active=5, n_off=5,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is None
+
+    def test_excludes_saturation_clamped(self):
+        """Saturation clamps don't count toward n_rate_eligible."""
+        obs = self._synthetic_batch(
+            n_active=30, n_off=10,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        # Pollute with saturation-clamped observations
+        for i in range(15):
+            obs.append(_rate_obs(
+                outdoor_temp_c=5.0, current_c=20.0, hp_setpoint=23.0,
+                room_rate=0.01, clamped=True, clamped_reason="saturated_high",
+                wall_time=_spread_wall_time(100 + i),
+            ))
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        # 30 active + 10 off = 40, saturation pollution excluded
+        assert result.n_rate_eligible == 40
+        assert result.n_rate_hp_off == 10
+
+    def test_outdoor_delta_uses_current_not_desired(self):
+        """T_out − T_a matches greybox parameterization (T_a = current_c),
+        NOT the setpoint-target convention (T_out − regressor_reference).
+
+        Build observations where current_c and desired_c differ; verify
+        that β_ua_c recovers the truth defined against (T_out − current_c).
+        """
+        obs: list[Observation] = []
+        # True rate = -0.002·(T_out − current_c).  current_c varies, desired_c
+        # held constant at 20 to expose a mis-conventioned outdoor_delta.
+        for i in range(40):
+            current_c = 18.0 + (i % 5)  # 18..22
+            outdoor_temp_c = 0.0 + (i % 15)
+            hp_offset = 1.0 + (i % 3)
+            hp_setpoint = current_c + hp_offset
+            rate = -0.002 * (outdoor_temp_c - current_c) + 0.003 * hp_offset
+            obs.append(Observation(
+                timestamp=0.0, wall_time=_spread_wall_time(i),
+                hp_setpoint=hp_setpoint, current_c=current_c,
+                desired_c=20.0,  # fixed — diverges from current_c
+                outdoor_temp_c=outdoor_temp_c, room_rate=rate,
+            ))
+        # Add some HP-off
+        for j in range(15):
+            current_c = 18.0 + (j % 5)
+            outdoor_temp_c = 0.0 + (j % 15)
+            rate = -0.002 * (outdoor_temp_c - current_c)
+            obs.append(Observation(
+                timestamp=0.0, wall_time=_spread_wall_time(50 + j),
+                hp_setpoint=current_c + 2.0, current_c=current_c,
+                desired_c=20.0,
+                outdoor_temp_c=outdoor_temp_c, room_rate=rate,
+                clamped=True, clamped_reason="no_output",
+            ))
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert abs(result.beta_rate[1] - (-0.002)) < 1e-4
+        assert abs(result.beta_rate[2] - 0.003) < 1e-4
+
+    def test_hp_off_drives_hp_offset_to_zero_in_features(self):
+        """HP-off classification → hp_offset feature = 0 even if hp_setpoint set.
+
+        If the implementation used hp_setpoint − current_c blindly for the
+        feature, β_hp_offset would absorb the c0 / ua_c contribution at
+        HP-off observations (since hp_setpoint is nonzero but HP is off).
+        With correct clamping, β_hp_offset stays at its true k_c.
+        """
+        obs: list[Observation] = []
+        # True model: rate = 0.001 + 0.004·hp_offset (when HP active),
+        # rate = 0.001 (when HP off, hp_offset = 0 by definition).
+        for i in range(40):
+            hp_offset = 1.0 + (i % 4)
+            obs.append(_rate_obs(
+                outdoor_temp_c=20.0, current_c=20.0,
+                hp_setpoint=20.0 + hp_offset,
+                room_rate=0.001 + 0.004 * hp_offset,
+                wall_time=_spread_wall_time(i),
+            ))
+        # HP-off observations: hp_setpoint=24.0 set but HP forced off.
+        # Wrong impl would credit β_hp_offset · 4 → bias both intercept and k_c.
+        for j in range(20):
+            obs.append(_rate_obs(
+                outdoor_temp_c=20.0, current_c=20.0,
+                hp_setpoint=24.0,  # Nonzero offset, but HP-off
+                room_rate=0.001,    # True idle rate
+                wall_time=_spread_wall_time(40 + j),
+                clamped=True, clamped_reason="no_output",
+            ))
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert abs(result.beta_rate[0] - 0.001) < 1e-4   # intercept
+        assert abs(result.beta_rate[2] - 0.004) < 1e-4   # k_c
+
+    def test_std_err_populated_and_finite(self):
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+            noise_std=0.0005, seed=42,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert len(result.beta_rate_std_err) == len(result.beta_rate)
+        # Triangulation logic reads per-coefficient std_err for the DEFER gate;
+        # it must produce finite numbers, not the float('inf') initial sentinel.
+        for se in result.beta_rate_std_err:
+            assert math.isfinite(se)
+            assert se >= 0.0
+
+    def test_outlier_rejection_refits_on_cleaned_set(self):
+        """3σ outliers are excluded and the coefficients re-fit on the clean set."""
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        # Inject 3 gross-outlier observations
+        for i in range(3):
+            obs.append(_rate_obs(
+                outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+                room_rate=0.5,  # ~100× larger than typical rates
+                wall_time=_spread_wall_time(200 + i),
+            ))
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+            outlier_sigma=3.0,
+        )
+        assert result is not None
+        assert result.n_outliers_excluded >= 3
+        # Coefficient recovery should be undamaged by the outliers
+        assert abs(result.beta_rate[2] - 0.005) < 1e-3
+
+    def test_missing_model_input_skips_observation(self):
+        """Observations missing a configured model input are excluded — leakage prevention."""
+        solar_entity = "sensor.test_solar"
+        # 25 with solar
+        obs = self._synthetic_batch(
+            n_active=20, n_off=5,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+            alpha_solar=2e-5, solar_entity=solar_entity,
+        )
+        # 20 without solar — same rate truth but no raw_readings[solar_entity]
+        for i in range(20):
+            obs.append(_rate_obs(
+                outdoor_temp_c=8.0 + (i % 12), current_c=20.0,
+                hp_setpoint=22.0, room_rate=0.0,
+                wall_time=_spread_wall_time(100 + i),
+            ))
+        result = weighted_least_squares_rate(
+            obs,
+            feature_order=_rate_feature_order(["solar"]),
+            model_inputs=[{"entity_id": solar_entity, "name": "solar"}],
+            min_observations=20,
+        )
+        assert result is not None
+        # Only the 25 obs with solar contribute; the 20 without are skipped.
+        assert result.n_rate_eligible == 25
+
+    def test_returns_none_on_bad_feature_order(self):
+        """Missing hp_offset slot → can't run the regression."""
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs,
+            feature_order=["intercept", "outdoor_delta", "sin_hour", "cos_hour"],
+            min_observations=20,
+        )
+        assert result is None
+
+    def test_uniform_weighting_not_equilibrium_weighting(self):
+        """Setpoint-target downweights high-rate obs; rate path treats them
+        as full-information samples of the function being learned.
+
+        Construct: half the obs have rate ≈ 0.001 (equilibrium-ish), half
+        have rate ≈ 0.015 (well above setpoint-target's threshold).  Both
+        halves agree on the true coefficient; if the rate path applied
+        equilibrium weighting, the estimate would still come out right
+        because both halves agree.  Force a DISAGREEMENT to make the test
+        diagnostic: give the high-rate half a higher implied β.
+        """
+        obs: list[Observation] = []
+        # Low-rate half: rate = 0.001 + 0.004·hp_offset
+        for i in range(25):
+            hp_offset = 1.0 + (i % 4)
+            obs.append(_rate_obs(
+                outdoor_temp_c=20.0, current_c=20.0,
+                hp_setpoint=20.0 + hp_offset,
+                room_rate=0.001 + 0.004 * hp_offset,
+                wall_time=_spread_wall_time(i),
+            ))
+        # High-rate half: rate = 0.001 + 0.010·hp_offset (note the 0.010, not 0.004)
+        for i in range(25):
+            hp_offset = 1.0 + (i % 4)
+            obs.append(_rate_obs(
+                outdoor_temp_c=20.0, current_c=20.0,
+                hp_setpoint=20.0 + hp_offset,
+                room_rate=0.001 + 0.010 * hp_offset,
+                wall_time=_spread_wall_time(25 + i),
+            ))
+        # Add a few HP-off so n_rate_hp_off > 0 (not strictly required here)
+        for j in range(10):
+            obs.append(_rate_obs(
+                outdoor_temp_c=20.0, current_c=20.0,
+                hp_setpoint=23.0, room_rate=0.001,
+                wall_time=_spread_wall_time(60 + j),
+                clamped=True, clamped_reason="no_output",
+            ))
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        # Under uniform weighting, β_hp_offset ≈ average of {0.004, 0.010} ≈ 0.007.
+        # Under setpoint-target equilibrium weighting, low-rate obs would
+        # dominate (weight ≈ 1.0 vs ≈ 0.64) and the estimate would skew
+        # toward 0.004.  Pin the uniform-weighting prediction.
+        assert 0.0055 < result.beta_rate[2] < 0.0085
+
+    def test_batch_result_setpoint_fields_empty(self):
+        """The rate fit returns a BatchResult; setpoint-target fields stay empty.
+
+        Callers must not confuse beta_batch with beta_rate.  Pin the
+        contract: rate path doesn't populate the setpoint-target slots.
+        """
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert result.beta_batch == []
+        assert result.beta_std_err == []
+        assert result.beta_rate != []
+        assert result.beta_rate_std_err != []
+
+    def test_returns_none_on_short_feature_order(self):
+        """feature_order with fewer than 3 entries can't carry intercept +
+        outdoor_delta + hp_offset."""
+        obs = self._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=["intercept", "outdoor_delta"],
+            min_observations=20,
+        )
+        assert result is None
+
+    def test_delta_from_room_input_subtracts_current_c(self):
+        """model_input with delta_from_room=True must subtract current_c from
+        the raw reading, matching the existing setpoint-target convention.
+
+        Construct an adjacent-zone input where the raw reading is the
+        absolute temperature; true model regresses on the (adjacent − room)
+        delta.  Verify β is recovered against the delta, not against the
+        absolute reading.
+        """
+        adj_entity = "sensor.test_adjacent"
+        obs: list[Observation] = []
+        # True model: rate = 0.005·hp_offset + 0.002·(adjacent − current_c)
+        for i in range(45):
+            current_c = 20.0
+            adjacent_temp = 18.0 + (i % 8)   # 18..25, delta vs room = -2..+5
+            hp_offset = 1.0 + (i % 3)
+            rate = 0.005 * hp_offset + 0.002 * (adjacent_temp - current_c)
+            obs.append(_rate_obs(
+                outdoor_temp_c=10.0, current_c=current_c,
+                hp_setpoint=current_c + hp_offset,
+                room_rate=rate, wall_time=_spread_wall_time(i),
+                raw_readings={adj_entity: adjacent_temp},
+            ))
+        # Some HP-off for hp_offset variation
+        for j in range(15):
+            current_c = 20.0
+            adjacent_temp = 18.0 + (j % 8)
+            rate = 0.002 * (adjacent_temp - current_c)
+            obs.append(_rate_obs(
+                outdoor_temp_c=10.0, current_c=current_c,
+                hp_setpoint=current_c + 2.0,
+                room_rate=rate, wall_time=_spread_wall_time(50 + j),
+                clamped=True, clamped_reason="no_output",
+                raw_readings={adj_entity: adjacent_temp},
+            ))
+        result = weighted_least_squares_rate(
+            obs,
+            feature_order=_rate_feature_order(["adjacent"]),
+            model_inputs=[
+                {"entity_id": adj_entity, "name": "adjacent",
+                 "delta_from_room": True},
+            ],
+            min_observations=20,
+        )
+        assert result is not None
+        # Layout: [intercept, outdoor_delta, hp_offset, adjacent, sin, cos]
+        assert abs(result.beta_rate[3] - 0.002) < 5e-4
+
+    def test_returns_none_when_all_obs_skipped_by_model_input(self):
+        """Eligible by core filter but all observations lack the model input
+        → m falls below min_observations after the inner skip loop."""
+        solar_entity = "sensor.test_solar"
+        # All 30 observations lack the solar entity reading.
+        obs = self._synthetic_batch(
+            n_active=20, n_off=10,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        # _synthetic_batch with solar_entity=None left raw_readings empty.
+        result = weighted_least_squares_rate(
+            obs,
+            feature_order=_rate_feature_order(["solar"]),
+            model_inputs=[{"entity_id": solar_entity, "name": "solar"}],
+            min_observations=20,
+        )
+        assert result is None

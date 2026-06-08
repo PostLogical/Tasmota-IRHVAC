@@ -5834,6 +5834,116 @@ class TestBatchWLSApply:
         pi._run_batch_analysis()
         assert pi._pi_integral == integral_before
 
+    @pytest.mark.asyncio
+    async def test_rate_regression_populated_from_greybox_buffer(self):
+        """_run_batch_analysis fills BatchResult.beta_rate from greybox buffer.
+
+        Pin the Probe A wiring: the rate regression draws from the greybox
+        buffer (HP-off observations included), NOT the WLS buffer (HP-off
+        rejected).  Populates the same BatchResult so the probe ANALYZE
+        step reads one consolidated object.  Per design plan
+        ``modular-cuddling-duckling.md`` Phase 2 "Idle-rate prediction
+        source".
+        """
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        entity._attr_hvac_mode = HVACMode.HEAT
+        pi._desired_temp = 21.0
+        pi._hp_setpoint = 21.0
+
+        import time as time_mod
+        from custom_components.tasmota_irhvac.pi.batch_learning import Observation
+        now = time_mod.monotonic()
+
+        # WLS buffer: HP-active observations (setpoint-target needs these to
+        # avoid the dispatch's insufficient_observations early-return).
+        for i in range(30):
+            pi._observation_buffer_heat.add(Observation(
+                timestamp=now + i * 900,
+                wall_time=1713650000.0 + i * 900,
+                hp_setpoint=22.0,
+                current_c=21.0 + (i % 3) * 0.1,
+                desired_c=21.0,
+                outdoor_temp_c=5.0 + float(i % 5),
+                room_rate=0.001, raw_readings={}, clamped=False,
+            ))
+
+        # Greybox buffer: HP-active + HP-off mix.  HP-off (clamped_reason=
+        # "no_output") is what makes the hp_offset coefficient identifiable
+        # — that's the WHOLE POINT of routing through the greybox buffer.
+        for i in range(30):
+            pi._greybox_buffer.add(Observation(
+                timestamp=now + i * 900,
+                wall_time=1713650000.0 + i * 900,
+                hp_setpoint=22.0 + (i % 3),  # vary hp_offset on active
+                current_c=21.0,
+                desired_c=21.0,
+                outdoor_temp_c=5.0 + float(i % 5),
+                room_rate=0.002, raw_readings={}, clamped=False,
+            ))
+        for j in range(15):
+            pi._greybox_buffer.add(Observation(
+                timestamp=now + (30 + j) * 900,
+                wall_time=1713650000.0 + (30 + j) * 900,
+                hp_setpoint=22.0, current_c=21.0, desired_c=21.0,
+                outdoor_temp_c=5.0 + float(j % 5),
+                room_rate=-0.0005, raw_readings={},
+                clamped=True, clamped_reason="no_output",
+            ))
+
+        pi._run_batch_analysis()
+
+        assert pi._last_batch_result is not None
+        # Rate fields populated — confirms the call ran and the result was
+        # merged into the persisted BatchResult.
+        assert pi._last_batch_result.beta_rate != []
+        assert pi._last_batch_result.beta_rate_std_err != []
+        # n_rate_eligible reflects greybox buffer admissions (45), not WLS
+        # buffer (30).  Distinct counts pin the routing.
+        assert pi._last_batch_result.n_rate_eligible == 45
+        assert pi._last_batch_result.n_rate_hp_off == 15
+        # Setpoint-target fields stay populated as before — rate path is
+        # additive, not a replacement.
+        assert pi._last_batch_result.beta_batch != []
+
+    @pytest.mark.asyncio
+    async def test_rate_regression_skipped_on_empty_greybox(self):
+        """No rate fit when greybox buffer is short of min_observations.
+
+        The setpoint-target path still runs (its data is separate), and
+        the rate-specific BatchResult fields stay at their defaults."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        entity._attr_hvac_mode = HVACMode.HEAT
+        pi._desired_temp = 21.0
+        pi._hp_setpoint = 21.0
+
+        import time as time_mod
+        from custom_components.tasmota_irhvac.pi.batch_learning import Observation
+        now = time_mod.monotonic()
+
+        # WLS buffer full enough for the setpoint-target dispatch.
+        for i in range(30):
+            pi._observation_buffer_heat.add(Observation(
+                timestamp=now + i * 900,
+                wall_time=1713650000.0 + i * 900,
+                hp_setpoint=22.0,
+                current_c=21.0 + (i % 3) * 0.1,
+                desired_c=21.0,
+                outdoor_temp_c=5.0 + float(i % 5),
+                room_rate=0.001, raw_readings={}, clamped=False,
+            ))
+        # Greybox buffer empty — rate fit must early-return None, defaults stick.
+
+        pi._run_batch_analysis()
+
+        assert pi._last_batch_result is not None
+        assert pi._last_batch_result.beta_rate == []
+        assert pi._last_batch_result.n_rate_eligible == 0
+        assert pi._last_batch_result.n_rate_hp_off == 0
+
 
 class TestControllableUncontrollableMetrics:
     """Tests for controllable/uncontrollable ITAE and CVH split."""
