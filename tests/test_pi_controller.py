@@ -8146,6 +8146,160 @@ class TestCusumProbeWiring:
         result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
         assert result is None
 
+    def test_railed_greybox_k_c_falls_back_to_wls(self):
+        """ASSUMPTION-TEST: greybox k_c at the lower rail (0.001 =
+        K_C_BOUNDS lower) is NOT identified — it's an optimizer
+        clamp.  Using it in hp_excess produces an artifact (any
+        actual HP contribution registers as 'excess' because model
+        thinks HP barely contributes).  Per user 2026-06-08 catch:
+        rail-check k_c and fall back to WLS β_hp_offset."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        # Greybox with k_c at the rail (lower clamp)
+        from custom_components.tasmota_irhvac.pi.greybox_observer import (
+            GreyboxResult, _BOUNDS_BY_NAME,
+        )
+        lo, hi = _BOUNDS_BY_NAME["k_c"]
+        pi._last_greybox_result = GreyboxResult(
+            n_observations=100, n_hp_on=80, n_hp_off=20,
+            c0=0.001, ua_c=0.005,
+            k_c=lo + (hi - lo) * 0.005,  # within rail tolerance of lower
+            alpha_c=0.05,
+            tau_eff=200.0, residual_rms=0.002, cost=1.0,
+            n_function_evals=10,
+            param_std_err={
+                "c0": 0.0005, "ua_c": 1e-4,
+                "k_c": 5e-4, "alpha_c": 5e-3,
+            },
+        )
+        # WLS rate fit with identified β_hp_offset (small CV)
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            BatchResult,
+        )
+        pi._last_batch_result = BatchResult(
+            n_total=0, n_eligible=0, beta_batch=[], beta_current=[],
+            residual_rms=0.0, max_coeff_change_pct=0.0, recommend_update=False,
+            beta_rate=[0.001, -0.002, 0.020, 0.0, 0.0],
+            beta_rate_std_err=[1e-4, 1e-4, 1e-4, 1e-4, 1e-4],
+            n_rate_eligible=200, n_rate_hp_off=50,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.04, probe_rate=0.0,
+            room_temp_start=21.0, room_temp_end=21.0,
+            hp_offset_at_baseline=2.0, hp_offset_during_probe=0.0,
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is not None
+        # WLS β_hp_offset = 0.020 used (greybox rejected as railed)
+        # hp_excess = 0.04 − 0.020·2 = 0
+        assert abs(result.hp_excess) < 1e-9
+
+    def test_railed_greybox_no_wls_returns_none(self):
+        """When greybox k_c is railed AND WLS isn't identified (no
+        fit OR std_err too loose), return None.  Direct measurements
+        still flow through analyze_probe via the state-machine path,
+        but hp_excess can't be computed without an anchor."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        from custom_components.tasmota_irhvac.pi.greybox_observer import (
+            GreyboxResult, _BOUNDS_BY_NAME,
+        )
+        lo, hi = _BOUNDS_BY_NAME["k_c"]
+        pi._last_greybox_result = GreyboxResult(
+            n_observations=100, n_hp_on=80, n_hp_off=20,
+            c0=0.001, ua_c=0.005, k_c=lo + (hi - lo) * 0.005,
+            alpha_c=0.05, tau_eff=200.0, residual_rms=0.002,
+            cost=1.0, n_function_evals=10,
+            param_std_err={
+                "c0": 0.0005, "ua_c": 1e-4,
+                "k_c": 5e-4, "alpha_c": 5e-3,
+            },
+        )
+        # No WLS rate fit (default None)
+        pi._last_batch_result = None
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.04, probe_rate=0.0,
+            room_temp_start=21.0, room_temp_end=21.0,
+            hp_offset_at_baseline=2.0, hp_offset_during_probe=0.0,
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is None
+
+    def test_wls_with_loose_std_err_rejected(self):
+        """ASSUMPTION-TEST: WLS β_hp_offset with large std_err (CV ≥ 0.5)
+        is NOT trusted as a fallback for k_c.  The user 2026-06-08
+        question 'does WLS detect when it's poorly identified' is
+        answered yes via this std_err / |β| check."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = None  # no greybox
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            BatchResult,
+        )
+        # β_hp_offset = 0.020, std_err = 0.020 → CV = 1.0 (≥ 0.5
+        # threshold) → rejected
+        pi._last_batch_result = BatchResult(
+            n_total=0, n_eligible=0, beta_batch=[], beta_current=[],
+            residual_rms=0.0, max_coeff_change_pct=0.0, recommend_update=False,
+            beta_rate=[0.001, -0.002, 0.020, 0.0, 0.0],
+            beta_rate_std_err=[1e-4, 1e-4, 0.020, 1e-4, 1e-4],
+            n_rate_eligible=200, n_rate_hp_off=50,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.04, probe_rate=0.0,
+            room_temp_start=21.0, room_temp_end=21.0,
+            hp_offset_at_baseline=2.0, hp_offset_during_probe=0.0,
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is None
+
+    def test_wls_bootstrap_short_rejected(self):
+        """ASSUMPTION-TEST: WLS β_hp_offset with n_rate_hp_off below
+        DEFAULT_MIN_HP_OFF_OBSERVATIONS is rejected (β can't be
+        identified without HP-off observations).  Independent of the
+        std_err check."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = None
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            BatchResult,
+        )
+        # Tight std_err BUT bootstrap-short (n_rate_hp_off=2 < 10)
+        pi._last_batch_result = BatchResult(
+            n_total=0, n_eligible=0, beta_batch=[], beta_current=[],
+            residual_rms=0.0, max_coeff_change_pct=0.0, recommend_update=False,
+            beta_rate=[0.001, -0.002, 0.020, 0.0, 0.0],
+            beta_rate_std_err=[1e-4, 1e-4, 1e-4, 1e-4, 1e-4],
+            n_rate_eligible=200, n_rate_hp_off=2,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.04, probe_rate=0.0,
+            room_temp_start=21.0, room_temp_end=21.0,
+            hp_offset_at_baseline=2.0, hp_offset_during_probe=0.0,
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is None
+
     def test_compute_probe_analysis_falls_back_to_wls_beta_hp_offset(self):
         """When greybox is missing but WLS rate fit has β_hp_offset,
         use that as k_c_model.  Independent estimator family with the

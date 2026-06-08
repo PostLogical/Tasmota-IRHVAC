@@ -196,6 +196,7 @@ from .ref_governor import ChatterMonitor, QRefBiaser, ReferenceGovernor
 from .boundary_estimator import BoundaryEstimator
 from .cusum_probe import CusumTriggeredProbe
 from .probe_classifier import (
+    DEFAULT_MIN_HP_OFF_OBSERVATIONS,
     ProbeAnalysis,
     analyze_probe,
     predict_idle_rate_greybox,
@@ -3007,19 +3008,61 @@ class PIController:
         """
         if measurements is None:
             return None
-        # Prefer greybox k_c (physics-grounded with Tikhonov priors);
-        # fallback to WLS rate's β_hp_offset (data-driven, no priors).
-        # Both estimate dT/dt per unit hp_offset — same physical
-        # quantity, independent estimators.
+        # Resolve k_c_model with identifiability checks.  Per user
+        # 2026-06-08 catch: a k_c at the lower rail (e.g., 0.001 from
+        # the K_C_BOUNDS lower clamp) is NOT identified data — it's
+        # an optimizer clamp.  Using that as the model in
+        # `hp_excess = actual − k_c · Δoffset` produces an artifact
+        # where any actual HP contribution registers as "excess"
+        # because the model thinks HP barely contributes.  Same
+        # discipline as `predict_idle_rate_greybox`: skip railed k_c.
+        #
+        # Greybox preferred (physics-grounded + Tikhonov priors).
+        # WLS β_hp_offset fallback when greybox not yet fit, gated by
+        # the bootstrap (n_rate_hp_off >= min) and a coefficient-of-
+        # variation check (std_err / |β| < 0.5 — β is identified at
+        # ≥ 2σ confidence).  If neither source is reliable, return
+        # None — the probe still RUNS (it always runs when triggered;
+        # the helper sized a reduction), but the action router won't
+        # have hp_excess to act on.  Direct-measurement signals
+        # (room_temp_net_change, hp_contribution) still flow through
+        # `analyze_probe` with greybox=None / wls=None.
+        from .greybox_observer import _BOUNDS_BY_NAME
+        _RAIL_FRACTION = 0.01
         k_c_model: float | None = None
+
+        # Try greybox first.
         if self._last_greybox_result is not None:
-            k_c_model = self._last_greybox_result.k_c
-        elif (
-            self._last_batch_result is not None
-            and len(self._last_batch_result.beta_rate) >= 3
-        ):
-            # beta_rate layout: [intercept, outdoor_delta, hp_offset, ...]
-            k_c_model = self._last_batch_result.beta_rate[2]
+            k_c_gb = self._last_greybox_result.k_c
+            lo, hi = _BOUNDS_BY_NAME["k_c"]
+            rail_tol = max((hi - lo) * _RAIL_FRACTION, 1e-9)
+            railed = k_c_gb <= lo + rail_tol or k_c_gb >= hi - rail_tol
+            if not railed:
+                k_c_model = k_c_gb
+
+        # Fall back to WLS β_hp_offset.  Bootstrap + std_err check
+        # together = "WLS reports it has identified this coefficient".
+        if k_c_model is None and self._last_batch_result is not None:
+            br = self._last_batch_result
+            if (
+                len(br.beta_rate) >= 3
+                and len(br.beta_rate_std_err) >= 3
+                and br.n_rate_hp_off >= DEFAULT_MIN_HP_OFF_OBSERVATIONS
+            ):
+                beta = br.beta_rate[2]  # hp_offset coefficient slot
+                se = br.beta_rate_std_err[2]
+                # Coefficient of variation: std_err small relative to
+                # |β| → identified.  Threshold 0.5 = β is at least 2σ
+                # above zero.  Mirrors the design's "tight std_err"
+                # discussion for predictor confidence.
+                if (
+                    math.isfinite(se)
+                    and se > 0
+                    and abs(beta) > 0
+                    and (se / abs(beta)) < 0.5
+                ):
+                    k_c_model = beta
+
         if k_c_model is None:
             return None
 
