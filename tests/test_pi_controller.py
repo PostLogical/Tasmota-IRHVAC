@@ -8051,3 +8051,155 @@ class TestBufferOldestAgeHoursCrossReboot:
             "Under mono-based logic, post-reboot small mono would dominate "
             "and the displayed age would be near 0 or negative."
         )
+
+
+class TestCusumProbeWiring:
+    """Tests for the CUSUM-triggered probe wiring (Probe A, #138).
+
+    Pins the integration between PIController and CusumTriggeredProbe:
+    config-flag default OFF, ``_last_probe_analysis`` lifecycle, and the
+    ``_compute_probe_analysis`` helper's k_c fallback semantics."""
+
+    def test_default_disabled(self):
+        """ASSUMPTION-TEST: default flag is OFF.  Production behavior is
+        unchanged until bench validation enables it explicitly."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        assert pi._cusum_probe_enabled is False
+        assert pi._cusum_probe.enabled is False
+        assert pi._last_probe_analysis is None
+
+    def test_enabled_via_config_flag(self):
+        config = make_pi_config()
+        config["pi_cusum_probe_enabled"] = True
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        assert pi._cusum_probe_enabled is True
+        assert pi._cusum_probe.enabled is True
+
+    def test_compute_probe_analysis_uses_greybox_k_c_first(self):
+        """ASSUMPTION-TEST: when greybox is available, k_c_model comes
+        from greybox.k_c (physics-grounded with Tikhonov priors)
+        rather than the WLS rate β_hp_offset (data-driven, no priors)."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+
+        from custom_components.tasmota_irhvac.pi.greybox_observer import (
+            GreyboxResult,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = GreyboxResult(
+            n_observations=100, n_hp_on=80, n_hp_off=20,
+            c0=0.001, ua_c=0.005, k_c=0.025, alpha_c=0.05,
+            tau_eff=200.0, residual_rms=0.002, cost=1.0,
+            n_function_evals=10,
+            param_std_err={
+                "c0": 0.0005, "ua_c": 1e-4,
+                "k_c": 5e-4, "alpha_c": 5e-3,
+            },
+        )
+        # Direct measurements representing a full-HP-off probe
+        # where HP was overdriving (hp_excess will fire).
+        m = ProbeMeasurements(
+            baseline_rate=0.04,
+            probe_rate=0.0,
+            room_temp_start=21.0,
+            room_temp_end=21.0,
+            hp_offset_at_baseline=2.0,
+            hp_offset_during_probe=-5.0,  # 16 - 21 = -5
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is not None
+        # hp_contribution = 0.04 - 0.0 = 0.04
+        assert abs(result.hp_contribution - 0.04) < 1e-9
+        # delta_hp_offset = 2.0 - (-5.0) = 7.0
+        # model_change = 0.025 · 7.0 = 0.175
+        # hp_excess = 0.04 - 0.175 = -0.135 (negative — model expected
+        # more contribution than actually happened, i.e. k_c too high).
+        assert abs(result.hp_excess - (-0.135)) < 1e-9
+
+    def test_compute_probe_analysis_returns_none_without_k_c(self):
+        """No greybox + no WLS rate → can't compute k_c_model → return
+        None.  Direct measurements alone don't give us the model anchor
+        for hp_excess; better to skip than mislead."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        # Both predictors absent
+        pi._last_greybox_result = None
+        # _last_batch_result starts None on fresh PIController
+
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.04, probe_rate=0.0,
+            room_temp_start=21.0, room_temp_end=21.0,
+            hp_offset_at_baseline=2.0, hp_offset_during_probe=0.0,
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is None
+
+    def test_compute_probe_analysis_falls_back_to_wls_beta_hp_offset(self):
+        """When greybox is missing but WLS rate fit has β_hp_offset,
+        use that as k_c_model.  Independent estimator family with the
+        same physical units."""
+        config = make_pi_config()
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        pi._inputs.outdoor_temp = 5.0
+        pi._last_greybox_result = None
+        # WLS rate fit with β_hp_offset = 0.020 at index 2
+        # (layout: [intercept, outdoor_delta, hp_offset, *inputs, sin, cos])
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            BatchResult,
+        )
+        pi._last_batch_result = BatchResult(
+            n_total=0, n_eligible=0, beta_batch=[], beta_current=[],
+            residual_rms=0.0, max_coeff_change_pct=0.0, recommend_update=False,
+            beta_rate=[0.001, -0.002, 0.020, 0.0, 0.0],
+            beta_rate_std_err=[1e-4, 1e-4, 1e-4, 1e-4, 1e-4],
+            n_rate_eligible=200, n_rate_hp_off=50,
+        )
+        from custom_components.tasmota_irhvac.pi.cusum_probe import (
+            ProbeMeasurements,
+        )
+        m = ProbeMeasurements(
+            baseline_rate=0.04, probe_rate=0.0,
+            room_temp_start=21.0, room_temp_end=21.0,
+            hp_offset_at_baseline=2.0, hp_offset_during_probe=0.0,
+        )
+        result = pi._compute_probe_analysis(m, t_a_at_analyze=21.0)
+        assert result is not None
+        # k_c_model = 0.020 (from WLS rate)
+        # model_change = 0.020 · 2.0 = 0.040
+        # hp_excess = 0.04 - 0.040 = 0.0 (correct k_c)
+        assert abs(result.hp_excess) < 1e-9
+
+    def test_disabled_probe_no_op_on_cusum_alarm(self):
+        """ASSUMPTION-TEST: with the flag default OFF, the probe state
+        machine ignores cusum_alarm.  Production behavior unchanged."""
+        config = make_pi_config()
+        # explicitly OFF (the default, but pin it)
+        config["pi_cusum_probe_enabled"] = False
+        entity = FakePIEntity(config)
+        pi = entity._pi
+
+        # Tick the probe directly with alarm — disabled probe stays IDLE
+        result = pi._cusum_probe.tick(
+            now_mono=0.0,
+            room_temp_rate=0.005,
+            current_c=21.0,
+            hp_setpoint=22,
+            is_heating=True,
+            cusum_alarm=True,
+            probe_target_setpoint=16,
+        )
+        assert pi._cusum_probe.state.name == "IDLE"
+        assert result.probe_active is False

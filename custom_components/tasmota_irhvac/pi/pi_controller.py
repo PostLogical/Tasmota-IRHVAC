@@ -194,6 +194,13 @@ from .performance_metrics import PerformanceMetrics
 from .auto_perturbation import AutoPerturbation, PerturbState
 from .ref_governor import ChatterMonitor, QRefBiaser, ReferenceGovernor
 from .boundary_estimator import BoundaryEstimator
+from .cusum_probe import CusumTriggeredProbe
+from .probe_classifier import (
+    ProbeAnalysis,
+    analyze_probe,
+    predict_idle_rate_greybox,
+    predict_idle_rate_wls,
+)
 from .regime_probe import ProbeState, RegimeProbe
 from .smith_predictor import SmithPredictor
 from .supplemental_controller import SupplementalController
@@ -488,6 +495,22 @@ class PIController:
         self._regime_probe = RegimeProbe(
             enabled=config.get(CONF_PI_AUTO_PERTURB_ENABLED, False),
         )
+
+        # CUSUM-triggered probe (Probe A, #138).  Default OFF — wiring
+        # in place but observability-first: produces ProbeAnalysis on
+        # CUSUM alarm, no action routing (latch / setpoint nudge) yet.
+        # Enable via config ``pi_cusum_probe_enabled`` for bench /
+        # bench-validation runs.  Per [[project-138-phase2-decisions]]:
+        # the probe DEPOSIT is the load-bearing scientific contribution
+        # per Forssell-Ljung; classifier verdict drives action mapping
+        # in a follow-up commit.
+        self._cusum_probe_enabled: bool = config.get(
+            "pi_cusum_probe_enabled", False,
+        )
+        self._cusum_probe = CusumTriggeredProbe(
+            enabled=self._cusum_probe_enabled,
+        )
+        self._last_probe_analysis: ProbeAnalysis | None = None
 
         # Passive boundary estimation: detects HP on/off transition from
         # residual room_rate vs delta.  Always on — works in observe-only.
@@ -2722,6 +2745,96 @@ class PIController:
     def _get_frozen_feature_set(self, rls: RLSModel) -> set[int]:
         """Return the set of frozen coefficient indices for batch WLS."""
         return {i for i in range(rls.n) if rls.frozen[i]}
+
+    def _compute_probe_analysis(
+        self,
+        measurements,  # ProbeMeasurements from cusum_probe
+        t_a_at_analyze: float,
+    ) -> ProbeAnalysis | None:
+        """Compose the multi-signal probe analysis at ANALYZE-now time.
+
+        Called from the PI tick when ``cusum_probe.tick()`` returns
+        ``analyze_now=True``.  Evaluates greybox + WLS-rate predictors
+        at the actual hp_offset during the probe (supports
+        reduced-setpoint probes), then calls
+        :func:`probe_classifier.analyze_probe`.
+
+        Returns None when no k_c estimate is available — without one,
+        ``hp_excess`` can't be interpreted.  Direct-measurement signals
+        (room_temp_net_change, hp_contribution) would still be useful
+        in that case, but committing the analysis without a k_c
+        anchor is misleading.  Probe observations still deposit into
+        the greybox buffer via the normal observation-recording flow
+        regardless of whether analysis runs (load-bearing per the lit
+        pass — Forssell-Ljung informativeness restoration).
+        """
+        if measurements is None:
+            return None
+        # Prefer greybox k_c (physics-grounded with Tikhonov priors);
+        # fallback to WLS rate's β_hp_offset (data-driven, no priors).
+        # Both estimate dT/dt per unit hp_offset — same physical
+        # quantity, independent estimators.
+        k_c_model: float | None = None
+        if self._last_greybox_result is not None:
+            k_c_model = self._last_greybox_result.k_c
+        elif (
+            self._last_batch_result is not None
+            and len(self._last_batch_result.beta_rate) >= 3
+        ):
+            # beta_rate layout: [intercept, outdoor_delta, hp_offset, ...]
+            k_c_model = self._last_batch_result.beta_rate[2]
+        if k_c_model is None:
+            return None
+
+        t_out = self._inputs.outdoor_temp
+        if t_out is None:
+            return None
+
+        # Solar value at probe time (whatever the model_input pipeline
+        # has) — used by both predictors.
+        raw_readings = self._inputs.build_raw_readings()
+        from .greybox_observer import find_solar_entity
+        solar_entity = find_solar_entity(self._inputs.model_inputs)
+        solar = (
+            raw_readings.get(solar_entity, 0.0)
+            if solar_entity is not None else 0.0
+        )
+
+        # Greybox prediction at probe-time conditions
+        gb_pred = predict_idle_rate_greybox(
+            self._last_greybox_result,
+            t_out=t_out,
+            t_a=t_a_at_analyze,
+            solar=solar,
+            hp_offset_during_probe=measurements.hp_offset_during_probe,
+        )
+        # WLS rate prediction
+        rate_feature_order = (
+            self._feature_order[:2] + ["hp_offset"]
+            + self._feature_order[2:]
+        )
+        import time as _time
+        wls_pred = predict_idle_rate_wls(
+            self._last_batch_result,
+            feature_order=rate_feature_order,
+            t_out=t_out,
+            t_a=t_a_at_analyze,
+            raw_readings=raw_readings,
+            model_inputs=self._inputs.model_inputs,
+            wall_time=_time.time(),
+            hp_offset_during_probe=measurements.hp_offset_during_probe,
+        )
+        return analyze_probe(
+            baseline_rate=measurements.baseline_rate,
+            probe_rate=measurements.probe_rate,
+            room_temp_start=measurements.room_temp_start,
+            room_temp_end=measurements.room_temp_end,
+            hp_offset_at_baseline=measurements.hp_offset_at_baseline,
+            hp_offset_during_probe=measurements.hp_offset_during_probe,
+            k_c_model=k_c_model,
+            greybox=gb_pred,
+            wls=wls_pred,
+        )
 
     def _evaluate_feature_unlocks(
         self,
@@ -6065,6 +6178,65 @@ class PIController:
                 self._boundary_estimator.record_probe_evidence(
                     probe_evidence[0], probe_evidence[1],
                 )
+
+        # ── CUSUM-triggered probe (Probe A, #138) — observability wiring ──
+        # Tick the CUSUM probe after the cal-band probe.  Cal-band has
+        # priority per the design plan ([[project-138-phase2-decisions]]):
+        # when cal-band is in BASELINE/PROBE, CUSUM probe defers via
+        # is_clamped=True.  This wiring is OBSERVABILITY-first: it runs
+        # the state machine end-to-end and records the multi-signal
+        # ProbeAnalysis on ``_last_probe_analysis`` when ANALYZE fires,
+        # but does NOT route action (no latch from this signal yet).
+        # Probe-target selection is full HP-off — pre-probe safety
+        # check (reduced-setpoint dispatch when full-off would crash
+        # comfort) is the next follow-up.  Default-OFF via
+        # ``_cusum_probe_enabled`` so production behavior unchanged
+        # until bench validation.
+        _cusum_alarm_for_probe = (
+            self._cusum_armed_this_tick
+            and self._cusum_probe_enabled
+        )
+        _cal_band_active = self._regime_probe.state in (
+            ProbeState.BASELINE, ProbeState.PROBE,
+        )
+        _cusum_probe_active = self._cusum_probe.state in (
+            ProbeState.BASELINE, ProbeState.PROBE,
+        )
+        cusum_probe_result = self._cusum_probe.tick(
+            now_mono=now_mono,
+            room_temp_rate=self._room_temp_rate,
+            current_c=current_c,
+            hp_setpoint=int(self._hp_setpoint),
+            is_heating=is_heating,
+            cusum_alarm=_cusum_alarm_for_probe,
+            probe_target_setpoint=(
+                int(self._min_temp_c) if _cusum_alarm_for_probe else None
+            ),
+            is_clamped=(
+                _cal_band_active
+                or (
+                    (self._hp_setpoint <= self._min_temp_c
+                     or self._hp_setpoint >= self._max_temp_c)
+                    and not _cusum_probe_active
+                )
+            ),
+            learning_suppressed=self._manual_ff_suppress,
+        )
+        if cusum_probe_result.force_setpoint is not None:
+            # PROBE-phase HP override.  Mirror the overtemp-regime
+            # pattern: also disable hp_observation_usable + signal
+            # hp_estimated_active=False so the WLS setpoint-target
+            # buffer rejects this observation (its y-target is
+            # meaningless during forced HP-off) and PI integrator
+            # freeze (Aström-Hägglund §3.5) kicks in.
+            self._hp_setpoint = cusum_probe_result.force_setpoint
+            hp_observation_usable = False
+            hp_estimated_active = False
+        if cusum_probe_result.analyze_now:
+            m = cusum_probe_result.measurements
+            self._last_probe_analysis = self._compute_probe_analysis(
+                m, t_a_at_analyze=current_c,
+            )
 
         # Boundary estimator Layer 2: track room_rate after setpoint changes
         self._boundary_estimator.tick(
