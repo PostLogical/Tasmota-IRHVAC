@@ -17,6 +17,7 @@ from custom_components.tasmota_irhvac.pi.snapshot import (
     BatchCoeff,
     BatchLearningSnapshot,
     BatchRunPayload,
+    BatchSkippedPayload,
     BoundaryUpdatePayload,
     ControllerConfig,
     ControllerReloadPayload,
@@ -26,9 +27,11 @@ from custom_components.tasmota_irhvac.pi.snapshot import (
     DriftDetection,
     FFContribution,
     FFContributionsSnapshot,
+    GreyboxBatchPayload,
     LagFilterSnapshot,
     LagFilterState,
     LagTauDiagnostic,
+    LatchArmedPayload,
     LearningSuppressionChangePayload,
     MaturityGatePayload,
     ModeChangePayload,
@@ -508,6 +511,66 @@ def test_tick_event_controller_reload_roundtrip_unknown_age():
             reason="ha_start",
             restored_from_storage=False,
             prior_run_age_s=None,
+        ),
+    )
+    assert TickEvent.from_dict(e.to_dict()) == e
+
+
+def test_tick_event_batch_skipped_roundtrip():
+    e = TickEvent(
+        kind=TickEventKind.BATCH_SKIPPED,
+        payload=BatchSkippedPayload(
+            reason="insufficient_observations", buffer_size=12, mode="heat",
+        ),
+    )
+    assert TickEvent.from_dict(e.to_dict()) == e
+
+
+def test_tick_event_latch_armed_roundtrip():
+    e = TickEvent(
+        kind=TickEventKind.OVERTEMP_LATCH_ARMED,
+        payload=LatchArmedPayload(
+            trigger="CUSUM_ANOMALY",
+            mode="heat",
+            overtemp_error=1.25,
+            details={"residual": 0.8, "peak_cusum": 12.5},
+        ),
+    )
+    assert TickEvent.from_dict(e.to_dict()) == e
+
+
+def test_tick_event_greybox_batch_roundtrip():
+    e = TickEvent(
+        kind=TickEventKind.GREYBOX_BATCH,
+        payload=GreyboxBatchPayload(
+            n_observations=180, timespan_seconds=604800.0,
+            dispatched_2r2c=True, fit_succeeded=True, fit_mode="heat",
+            tau_hp=900.0, tau_hp_se=50.0,
+            k_c=0.025, k_c_se=0.002,
+            ua_c=0.18, ua_c_se=0.01,
+            k_w=0.0005, mass_ratio=0.35, residual_rms=0.06,
+            bridge_gates_passed=True,
+            chain_prior_before={"k_c_heat": [0.02, 0.005]},
+            chain_promoted_slots={"k_c_heat": [0.025, 0.002]},
+        ),
+    )
+    assert TickEvent.from_dict(e.to_dict()) == e
+
+
+def test_tick_event_greybox_batch_roundtrip_empty_chain():
+    """Cold-start: no slots promoted yet, no slots promoted this batch."""
+    e = TickEvent(
+        kind=TickEventKind.GREYBOX_BATCH,
+        payload=GreyboxBatchPayload(
+            n_observations=42, timespan_seconds=86400.0,
+            dispatched_2r2c=False, fit_succeeded=False, fit_mode="cool",
+            tau_hp=None, tau_hp_se=None,
+            k_c=None, k_c_se=None,
+            ua_c=None, ua_c_se=None,
+            k_w=None, mass_ratio=None, residual_rms=None,
+            bridge_gates_passed=False,
+            chain_prior_before={},
+            chain_promoted_slots={},
         ),
     )
     assert TickEvent.from_dict(e.to_dict()) == e
