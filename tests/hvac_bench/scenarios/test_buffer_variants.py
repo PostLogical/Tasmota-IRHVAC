@@ -286,7 +286,7 @@ def _compute_variant_results(
         out: dict[str, dict[str, FullStackResult]] = {}
         for vname, size, policy in VARIANTS:
             out[vname] = {}
-            for sname in SEASONS:
+            for sname in _SEASON_WINDOWS:
                 out[vname][sname] = runner(
                     sname, max_size=size, policy=policy, n_days=n_days,
                 )
