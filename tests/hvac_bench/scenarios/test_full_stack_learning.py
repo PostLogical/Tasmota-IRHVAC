@@ -301,7 +301,9 @@ class TestWrongSeedsConvergence:
         # bound is generous-but-still-meaningful at both cadences; tighten
         # after #97 resolves the bench/prod batch-timing fidelity gap (which
         # may also affect wrong-seed recovery behavior).
-        streak_minutes = result.longest_violation_streak * config.tick_minutes
+        config_tick_minutes = TestWrongSeedsConvergence._make_config(
+            n_days=30, weather="synth").tick_minutes
+        streak_minutes = result.longest_violation_streak * config_tick_minutes
         assert streak_minutes <= 600, (
             f"Violation streak too long: {result.longest_violation_streak} "
             f"ticks ({streak_minutes:.0f} min, bound 600 min)"
