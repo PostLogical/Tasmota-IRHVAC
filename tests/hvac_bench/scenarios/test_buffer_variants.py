@@ -25,6 +25,7 @@ sweeps where reproducible knobs matter more than realism.
 from __future__ import annotations
 
 import logging
+from typing import Callable
 
 import pytest
 
@@ -316,9 +317,35 @@ def run_buffer_variants_summary() -> None:
 
 
 @pytest.fixture(scope="module")
-def variant_results() -> dict[str, dict[str, FullStackResult]]:
-    """Run all (variant × season) combos once.  See _compute_variant_results."""
-    return _compute_variant_results()
+def variant_results() -> Callable[[str, str], FullStackResult]:
+    """Memoizing per-cell (variant, season) runner.
+
+    Compute and cache one cell on demand; ``_run_with_variant`` runs
+    only when first requested.  Cheap targeted regen ``-k spring_plus_60``
+    triggers 12 cells instead of all 32.  ``test_no_variant_diverges``
+    explicitly iterates VARIANTS × _SEASON_WINDOWS to populate everything
+    when selected, so full runs do the same total work as the eager
+    version they replaced.
+    """
+    pi_logger = logging.getLogger("custom_components.tasmota_irhvac")
+    prev = pi_logger.level
+    pi_logger.setLevel(logging.ERROR)
+    cache: dict[tuple[str, str], FullStackResult] = {}
+    var_specs = {vname: (size, policy) for vname, size, policy in VARIANTS}
+
+    def get(vname: str, sname: str) -> FullStackResult:
+        key = (vname, sname)
+        if key not in cache:
+            size, policy = var_specs[vname]
+            cache[key] = _run_with_variant(
+                sname, max_size=size, policy=policy, n_days=90,
+            )
+        return cache[key]
+
+    try:
+        yield get
+    finally:
+        pi_logger.setLevel(prev)
 
 
 # ── Pretty printing ──────────────────────────────────────────────────────
@@ -410,8 +437,9 @@ class TestBufferVariants:
         diff, not just terminal divergence.
         """
         from tests.hvac_bench.full_stack_runner import summarize_post_fill
-        for vname, by_season in variant_results.items():
-            for sname, r in by_season.items():
+        for vname, _size, _policy in VARIANTS:
+            for sname in _SEASON_WINDOWS:
+                r = variant_results(vname, sname)
                 od = r.final_coefs.get("outdoor_delta", 0.0)
                 solar = r.final_coefs.get("Solar Proxy", 0.0)
                 bench_metrics[f"{vname}__{sname}__outdoor_delta"] = od
@@ -483,7 +511,7 @@ def test_variant_cell(
     from tests.hvac_bench.full_stack_runner import summarize_post_fill
 
     vname, size, policy = variant
-    r = variant_results[vname][season]
+    r = variant_results(vname, season)
     bs = r.final_coefs.get("Solar Proxy", float("nan"))
     od = r.final_coefs.get("outdoor_delta", float("nan"))
     # Trajectory at canonical days for drift inspection
