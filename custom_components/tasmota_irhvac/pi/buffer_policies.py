@@ -441,7 +441,7 @@ class TimeWindowPolicy:
         xtx: list[list[float]] | None,
     ) -> EvicteeChoice:
         m = len(observations)
-        if m == 0:
+        if m == 0:  # pragma: no cover — buffer.add() invokes find_evictee only when full
             return EvicteeChoice(index=-1, score=float("inf"))
         oldest_idx = 0
         oldest_ts = observations[0].wall_time
