@@ -5612,8 +5612,20 @@ class TestObservationRecordingZoneModel:
         assert no_output[-1].hp_setpoint is not None
 
     @pytest.mark.asyncio
-    async def test_uncertain_zone_records_setpoint(self):
-        """In uncertain zone (cal_min < delta < cal_max), hp_setpoint is recorded."""
+    async def test_middle_of_calband_records_setpoint(self):
+        """In the middle of cal_band (delta near cal_midpoint), hp_setpoint is recorded.
+
+        Convention A (2026-06-04): obs.hp_setpoint records the post-tick value.
+        Outdoor_temp = desired_temp drives FF ≈ 0 so the tick does not push
+        hp_setpoint outside the cal_band.
+
+        Note: the older cal_min-based ``hp_contribution_uncertain=True`` flag for
+        the middle-of-band case was deliberately removed by the cal_midpoint
+        rework (pi_controller.py:7182-7191 docstring; cal_min-based check was
+        flagging ~13.5% of normal cycling as uncertain, corrupting greybox ID).
+        This test now covers only the recording behavior — observation is
+        captured with hp_setpoint set and not marked no_output.
+        """
         config = make_pi_config()
         entity = FakePIEntity(config)
         pi = entity._pi
@@ -5623,22 +5635,19 @@ class TestObservationRecordingZoneModel:
         entity._attr_current_temperature = 22.0
         pi._pi_integral = 0.0
         pi._sensor_filter_tau = 0
-        pi._inputs.outdoor_temp = 5.0
+        pi._inputs.outdoor_temp = 22.0  # outdoor_delta = 0 → FF ≈ 0 → setpoint stays in cal_band
 
         await pi._pi_tick()
 
         obs = pi._greybox_buffer.get_all()
         assert len(obs) >= 1
         last = obs[-1]
-        # Not definitely off → hp_setpoint should be recorded (not None)
+        # Middle of band → hp_setpoint should be recorded (not None)
         assert last.hp_setpoint is not None, (
-            "Uncertain zone: hp_setpoint should be recorded"
+            "Middle of cal_band: hp_setpoint should be recorded"
         )
         assert last.clamped_reason != "no_output", (
-            "Uncertain zone: should not be marked no_output"
-        )
-        assert last.hp_contribution_uncertain is True, (
-            "Uncertain zone: should be flagged uncertain"
+            "Middle of cal_band: should not be marked no_output"
         )
 
     @pytest.mark.asyncio
