@@ -1417,10 +1417,7 @@ class DiversityAwareBuffer:
         m = len(self._buffer)
         if self._feature_vectors_np is not None:
             X = self._feature_vectors_np[:m]
-        else:
-            # Defensive: rebuild when the cache isn't initialized (e.g.,
-            # numpy was unavailable at construction). Should not happen on
-            # the numpy path that reaches this method.
+        else:  # pragma: no cover — cache absent only when numpy unavailable at construction; numpy-only method is unreachable then
             n = self._n_features
             X = np.empty((m, n), dtype=np.float64)
             for i, obs in enumerate(self._buffer):
@@ -2734,7 +2731,7 @@ def weighted_least_squares(
         # entries become zero (mirrors `if i < len(row) else 0.0`).
         try:
             X_arr = np.asarray(full_X, dtype=float)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError):  # pragma: no cover — ragged-row recovery; production callers produce uniform-width rows
             X_arr = np.zeros((m_full, n), dtype=float)
             for k in range(m_full):
                 row = full_X[k]
@@ -3029,7 +3026,7 @@ def weighted_least_squares_rate(
             XtWX[i][i] += ridge
 
     beta_norm = _solve_symmetric(XtWX, XtWy, n_features)
-    if beta_norm is None:
+    if beta_norm is None:  # pragma: no cover — ridge=1e-6 regularization keeps XtWX invertible
         return None
     beta = [beta_norm[i] / col_scales[i] for i in range(n_features)]
 
@@ -3218,13 +3215,13 @@ def _compute_vif_from_features(
             row = X[k]
             for i in range(m):
                 ri = i + 1  # skip intercept
-                if ri >= len(row):
+                if ri >= len(row):  # pragma: no cover — ragged-row skip; production rows have uniform width
                     continue
                 vi = row[ri]
                 xrow = xtx[i]
                 for j in range(m):
                     rj = j + 1
-                    if rj >= len(row):
+                    if rj >= len(row):  # pragma: no cover — ragged-row skip; production rows have uniform width
                         continue
                     xrow[j] += vi * row[rj]
 

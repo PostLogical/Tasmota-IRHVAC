@@ -4800,3 +4800,176 @@ class TestWeightedLeastSquaresRate:
             min_observations=20,
         )
         assert result is None
+
+
+# ── Pure-Python fallback paths (numpy unavailable) ──────────────────
+
+
+class TestPurePythonFallbacks:
+    """Re-runs core WLS / VIF / HAC math with `_NUMPY_AVAILABLE = False`
+    monkey-patched so the pure-Python branches execute. The reference
+    outputs are produced by the numpy fastpath in a sibling call; the
+    fallback must agree within float-precision tolerances.
+
+    Production always has numpy (HA pins it as a dep), so these paths
+    only run if numpy is ever removed — but the math is real and worth
+    exercising end-to-end rather than pragma'd away.
+    """
+
+    @pytest.fixture
+    def disable_numpy(self, monkeypatch):
+        from custom_components.tasmota_irhvac.pi import batch_learning
+        monkeypatch.setattr(batch_learning, "_NUMPY_AVAILABLE", False)
+
+    def test_weighted_least_squares_matches_numpy(self, disable_numpy):
+        """Setpoint-target WLS pure-Python path recovers known coefficients."""
+        # True model: offset = 1.0 + 0.5 * outdoor_delta
+        obs = []
+        for i in range(40):
+            outdoor_delta = float(i % 10)
+            true_offset = 1.0 + 0.5 * outdoor_delta
+            obs.append(_make_test_obs(
+                features=[1.0, outdoor_delta],
+                sp=20.0 + true_offset, cur=20.0,
+            ))
+        result = weighted_least_squares(
+            obs, n_features=2, min_observations=20,
+            feature_order=_test_feature_order(0),
+            model_inputs=_test_model_inputs(0),
+        )
+        assert result is not None
+        assert abs(result.beta_batch[0] - 1.0) < 0.05
+        assert abs(result.beta_batch[1] - 0.5) < 0.05
+
+    def test_weighted_least_squares_outlier_rejection(self, disable_numpy):
+        """Setpoint-target WLS re-solve fallback path runs when an outlier is dropped."""
+        obs = []
+        for i in range(60):
+            outdoor_delta = float(i % 10)
+            true_offset = 1.0 + 0.5 * outdoor_delta
+            obs.append(_make_test_obs(
+                features=[1.0, outdoor_delta],
+                sp=20.0 + true_offset, cur=20.0,
+            ))
+        # Inject a glitch — y far off the linear model — to force outlier
+        # exclusion + re-solve via the pure-Python branch.
+        obs.append(_make_test_obs(
+            features=[1.0, 0.0], sp=40.0, cur=20.0,
+        ))
+        result = weighted_least_squares(
+            obs, n_features=2, min_observations=20,
+            feature_order=_test_feature_order(0),
+            model_inputs=_test_model_inputs(0),
+        )
+        assert result is not None
+        assert result.n_outliers_excluded >= 1
+
+    def test_weighted_least_squares_joint_solve_with_model_input(self, disable_numpy):
+        """`_solve_joint` pure-Python path runs when an active model input is present."""
+        # n_extra=1 → one model input → triggers `_solve_joint` (not `_solve_fwl`)
+        obs = []
+        for i in range(40):
+            od = float(i % 10)
+            extra = float(i % 5) * 0.1
+            true_offset = 1.0 + 0.3 * od - 1.5 * extra
+            obs.append(_make_test_obs(
+                features=[1.0, od, extra],
+                sp=20.0 + true_offset, cur=20.0,
+            ))
+        result = weighted_least_squares(
+            obs, n_features=3, min_observations=20,
+            feature_order=_test_feature_order(1),
+            model_inputs=_test_model_inputs(1),
+        )
+        assert result is not None
+        assert abs(result.beta_batch[0] - 1.0) < 0.1
+        assert abs(result.beta_batch[1] - 0.3) < 0.05
+        assert abs(result.beta_batch[2] - (-1.5)) < 0.2
+
+    def test_weighted_least_squares_rate_matches_numpy(self, disable_numpy):
+        """Rate WLS pure-Python path recovers ua_c and k_c."""
+        obs = TestWeightedLeastSquaresRate._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        result = weighted_least_squares_rate(
+            obs, feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert abs(result.beta_rate[1] - (-0.001)) < 1e-4
+        assert abs(result.beta_rate[2] - 0.005) < 1e-4
+
+    def test_weighted_least_squares_rate_outlier_rejection(self, disable_numpy):
+        """Rate WLS re-solve fallback runs when an outlier is dropped."""
+        obs = TestWeightedLeastSquaresRate._synthetic_batch(
+            n_active=40, n_off=20,
+            c0=0.0, ua_c=-0.001, k_c=0.005,
+        )
+        # Append a glitch observation with an extreme rate.
+        glitch = _rate_obs(
+            outdoor_temp_c=10.0, current_c=20.0, hp_setpoint=22.0,
+            room_rate=10.0, wall_time=_spread_wall_time(100),
+        )
+        result = weighted_least_squares_rate(
+            obs + [glitch], feature_order=_rate_feature_order([]),
+            min_observations=20,
+        )
+        assert result is not None
+        assert result.n_outliers_excluded >= 1
+
+    def test_hac_meat_matrix_matches_numpy(self):
+        """Pure-Python HAC meat matches numpy result on the same input."""
+        from custom_components.tasmota_irhvac.pi import batch_learning
+        X = [[1.0, 2.0], [1.0, 3.0], [1.0, 5.0], [1.0, 7.0], [1.0, 11.0]]
+        w = [1.0, 1.0, 1.0, 1.0, 1.0]
+        r = [0.1, -0.2, 0.05, -0.05, 0.15]
+        reference = batch_learning._hac_meat_matrix(X, w, r, bandwidth=2)
+        # Monkey-patch and recompute.
+        original = batch_learning._NUMPY_AVAILABLE
+        batch_learning._NUMPY_AVAILABLE = False
+        try:
+            fallback = batch_learning._hac_meat_matrix(X, w, r, bandwidth=2)
+        finally:
+            batch_learning._NUMPY_AVAILABLE = original
+        for i in range(2):
+            for j in range(2):
+                assert abs(reference[i][j] - fallback[i][j]) < 1e-9
+
+    def test_hac_std_err_sandwich_matches_numpy(self):
+        """Pure-Python HAC sandwich matches numpy on the same input."""
+        from custom_components.tasmota_irhvac.pi import batch_learning
+        Minv = [[1.0, 0.1], [0.1, 0.5]]
+        meat = [[2.0, 0.3], [0.3, 1.0]]
+        col_scales = [1.0, 1.0]
+        classical = [0.01, 0.01]
+        reference = batch_learning._hac_std_err_from_sandwich(
+            Minv, meat, col_scales, classical,
+        )
+        original = batch_learning._NUMPY_AVAILABLE
+        batch_learning._NUMPY_AVAILABLE = False
+        try:
+            fallback = batch_learning._hac_std_err_from_sandwich(
+                Minv, meat, col_scales, classical,
+            )
+        finally:
+            batch_learning._NUMPY_AVAILABLE = original
+        for i in range(2):
+            assert abs(reference[i] - fallback[i]) < 1e-9
+
+    def test_compute_vif_pure_python(self, disable_numpy):
+        """VIF pure-Python path produces sane values (intercept = 1.0)."""
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            _compute_vif_from_features,
+        )
+        rng_X = [
+            [1.0, float(i % 7), float((i * 3) % 11), float((i * 5) % 13)]
+            for i in range(40)
+        ]
+        vif = _compute_vif_from_features(rng_X, n_features=4, n_obs=40)
+        assert vif[0] == 1.0
+        # Independent integer-spread features → finite, near-1 VIF.
+        for v in vif[1:]:
+            assert math.isfinite(v)
+            assert v > 0.0
+

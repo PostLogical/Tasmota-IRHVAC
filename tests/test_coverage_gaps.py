@@ -4205,6 +4205,40 @@ class TestBatchLearningGaps:
         min_lev = buf.get_min_leverage()
         assert min_lev > 0.0
 
+    def test_diversity_buffer_get_min_leverage_numpy_fastpath(self):
+        """Buffers larger than 50 obs route through the vectorized numpy einsum path."""
+        from custom_components.tasmota_irhvac.pi.batch_learning import DiversityAwareBuffer
+
+        buf = DiversityAwareBuffer(
+            n_features=2, max_size=200,
+            feature_order=["intercept", "outdoor_delta"],
+            model_inputs=[],
+        )
+        # 60 > 50 — exercises `_find_min_leverage_idx_np` via the
+        # `_NUMPY_AVAILABLE and len > 50` gate.
+        for i in range(60):
+            buf.add(self._make_obs(t=float(i), outdoor_temp_c=22.0 + 0.1 * i))
+        min_lev = buf.get_min_leverage()
+        assert min_lev > 0.0
+
+    def test_diversity_buffer_get_min_leverage_decreasing_loop(self):
+        """Pure-Python loop updates min when a later observation has lower leverage."""
+        from custom_components.tasmota_irhvac.pi.batch_learning import DiversityAwareBuffer
+
+        buf = DiversityAwareBuffer(
+            n_features=2,
+            feature_order=["intercept", "outdoor_delta"],
+            model_inputs=[],
+        )
+        # Add observations spaced so the *later* point has lower leverage,
+        # forcing the `if lev < min_lev:` branch to fire inside the
+        # pure-Python loop (≤50 obs → numpy fastpath disabled).
+        buf.add(self._make_obs(t=1.0, outdoor_temp_c=40.0))
+        buf.add(self._make_obs(t=2.0, outdoor_temp_c=39.0))
+        buf.add(self._make_obs(t=3.0, outdoor_temp_c=22.0))
+        min_lev = buf.get_min_leverage()
+        assert min_lev > 0.0
+
     def test_sherman_morrison_near_singular_skips_update(self):
         """Near-singular denominator in Sherman-Morrison update is skipped safely."""
         from custom_components.tasmota_irhvac.pi.batch_learning import DiversityAwareBuffer
