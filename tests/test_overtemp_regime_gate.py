@@ -905,6 +905,29 @@ async def test_cal_midpoint_hysteresis_reenter_active_below_margin():
 
 
 @pytest.mark.asyncio
+async def test_cal_midpoint_hysteresis_cool_reenter_active_above_margin():
+    """Cool-mode mirror: when state is inactive, only transition to active
+    when delta clearly above cal_midpoint + hysteresis (room got too warm
+    for the AC to leave off)."""
+    entity = _make_entity(mode=HVACMode.COOL, outdoor_c=30.0)
+    pi = entity._pi
+    pi._desired_temp = 22.0
+    pi._hp_setpoint = 22
+    pi._cal_midpoint_warmup_pending = False
+    pi._hp_estimated_active_state = False
+
+    # Within margin: stays inactive (delta = +0.2 < 0 + 0.3 hyst)
+    entity._attr_current_temperature = 22.2
+    await _tick(pi, mono=1000.0)
+    assert pi._hp_estimated_active_state is False
+
+    # Beyond margin: transitions to active (delta = +0.5 > 0 + 0.3 hyst)
+    entity._attr_current_temperature = 22.5
+    await _tick(pi, mono=2000.0)
+    assert pi._hp_estimated_active_state is True
+
+
+@pytest.mark.asyncio
 async def test_regime_enters_in_cool_when_room_under():
     """Cool mode mirror: room < desired - ENTER triggers gate."""
     entity = _make_entity(mode=HVACMode.COOL, outdoor_c=30.0)

@@ -687,6 +687,36 @@ class TestAnomalyCauseHints:
         assert "heat loss" in anomaly_issues[0][3]["direction"]
 
     @pytest.mark.asyncio
+    async def test_non_qualifying_anomaly_skipped(self, hass, setup_pi_integration):
+        """AnomalyEvent that fails repair_qualifies (e.g. sign_matches_mode but
+        room not overtemp) is filtered out — no anomalous_observation issue
+        is emitted."""
+        from .conftest import get_climate_entity
+        from datetime import datetime
+        from custom_components.tasmota_irhvac.pi.health_checks import AnomalyEvent
+
+        entry = await setup_pi_integration()
+        entity = get_climate_entity(hass, entry)
+        pi = entity._pi
+
+        now = datetime.now()
+        # Heating + negative residual = sign_matches_mode; requires
+        # current > desired (overtemp) to qualify. Provide an
+        # under-temp room (current < desired) so repair_qualifies returns
+        # False — exercises the `continue` skip branch.
+        pi._anomaly_events.append(AnomalyEvent(
+            start_time=now, start_mono=1000.0,
+            end_time=now, end_mono=1000.0,
+            tick_count=1, mean_residual=-0.5,
+            peak_cusum=12.0, mode="heat",
+            current_c=19.0, desired_c=20.0,  # under-temp → does NOT qualify
+        ))
+
+        issues = pi._check_tuning_health()
+        anomaly_issues = [i for i in issues if "anomalous_observation" in i[0]]
+        assert anomaly_issues == []
+
+    @pytest.mark.asyncio
     async def test_heat_negative_residual(self, hass, setup_pi_integration):
         """Heating + negative residual → 'unexpected heat gain'."""
         from .conftest import get_climate_entity

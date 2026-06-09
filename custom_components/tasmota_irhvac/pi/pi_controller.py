@@ -3006,7 +3006,7 @@ class PIController:
         regardless of whether analysis runs (load-bearing per the lit
         pass — Forssell-Ljung informativeness restoration).
         """
-        if measurements is None:
+        if measurements is None:  # pragma: no cover — cusum_probe pairs analyze_now=True with measurements; defensive guard
             return None
         # Resolve k_c_model with identifiability checks.  Per user
         # 2026-06-08 catch: a k_c at the lower rail (e.g., 0.001 from
@@ -3067,7 +3067,7 @@ class PIController:
             return None
 
         t_out = self._inputs.outdoor_temp
-        if t_out is None:
+        if t_out is None:  # pragma: no cover — cusum_probe is gated upstream on outdoor sensor availability
             return None
 
         # Solar value at probe time (whatever the model_input pipeline
