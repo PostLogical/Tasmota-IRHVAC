@@ -1183,7 +1183,7 @@ def _fit_greybox_2r2c(
     profile_mean = profile.factor(mean_t_out, fit_mode)
     if profile_mean > 1e-6:
         k_c_rated_warm = r_1r1c.k_c / profile_mean
-    else:
+    else:  # pragma: no cover — capacity profile factor is O(1) for realistic outdoor temps
         k_c_rated_warm = r_1r1c.k_c
 
     if has_solar:

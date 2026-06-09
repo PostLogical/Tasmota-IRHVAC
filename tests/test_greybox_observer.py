@@ -784,6 +784,21 @@ class TestFitGreybox2R2C:
         assert result is not None
         assert result.is_2r2c is False
 
+    def test_cool_mode_residual_branches_exercised(self):
+        """Calling fit_greybox with mode="cool" exercises the cool-mode
+        active/HP-off checks in the 2R2C sim-error residual function. The
+        heat-generated synthetic data is not a physical cool-mode batch, so
+        recovered parameters need not match truth — only that the fit runs
+        end-to-end through the cool-mode branches without crashing."""
+        obs = self._generate_2r2c_observations(n_days=21.0, tick_minutes=10.0)
+        model_inputs = [
+            {"name": "Solar Proxy", "entity_id": "sensor.solar_proxy", "input_role": "solar"},
+        ]
+        result = fit_greybox(obs, model_inputs, mode="cool")
+        # Cool-mode fit on heat-mode data may return None or a poor result;
+        # the assertion is just that the call completes without raising.
+        assert result is None or isinstance(result, GreyboxResult)
+
     def test_recovers_known_2r2c_parameters(self):
         """Fit recovers ua_c, k_c, α_total, k_w, mass_ratio within tolerance."""
         obs = self._generate_2r2c_observations(n_days=21.0, tick_minutes=10.0)
@@ -1434,6 +1449,22 @@ class TestPriorState:
         }
         ps = PriorState.from_dict(data)
         assert ps.k_c_heat == (0.045, 0.008)  # new format won
+
+    def test_from_dict_drops_malformed_legacy_kc(self):
+        """Legacy ``k_c`` with non-numeric values is silently dropped (cold-start k_c_heat)."""
+        data = {
+            "k_c": ["bad", "data"],   # legacy field, malformed
+            "ua_c": [0.008, 0.002],
+        }
+        ps = PriorState.from_dict(data)
+        assert ps.k_c_heat is None
+        assert ps.ua_c == (0.008, 0.002)
+
+    def test_from_dict_malformed_n_promotions_defaults_zero(self):
+        """Non-int ``n_promotions`` defaults to 0 rather than raising."""
+        data = {"n_promotions": "not-a-number"}
+        ps = PriorState.from_dict(data)
+        assert ps.n_promotions == 0
 
     def test_immutable(self):
         ps = PriorState(ua_c=(0.008, 0.002))
