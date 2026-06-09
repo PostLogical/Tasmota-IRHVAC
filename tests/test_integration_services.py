@@ -82,6 +82,27 @@ class TestPIServices:
         assert entity._pi._rls_heat.beta[0] == 0.0  # Reset to seed
         assert entity._pi._rls_heat.observation_count == 0
 
+    @pytest.mark.asyncio
+    async def test_reset_greybox_priors(self, hass, setup_pi_integration):
+        """reset_greybox_priors service should clear the Pathak chain priors."""
+        entry = await setup_pi_integration()
+        entity = get_climate_entity(hass, entry)
+        pi = entity._pi
+
+        from custom_components.tasmota_irhvac.pi.greybox_observer import PriorState
+        pi._greybox_prior_state = PriorState(
+            k_c_heat=(0.025, 0.002), n_promotions=3,
+        )
+
+        await hass.services.async_call(
+            DOMAIN, "reset_greybox_priors",
+            {"entity_id": entity.entity_id},
+            blocking=True,
+        )
+
+        assert pi._greybox_prior_state.n_promotions == 0
+        assert pi._greybox_prior_state.k_c_heat is None
+
 
 class TestLearningReset:
     """Tests for the unified learning_reset service."""
