@@ -3360,6 +3360,76 @@ class TestWLSDetectedTau:
                 for r in caplog.records
             ), "Stable re-pass should not emit the >30% shift INFO log"
 
+    def test_a5_sin_cos_diagnostic_logged(self, caplog):
+        """A5: every batch with sin/cos in the feature set emits a DEBUG
+        diagnostic capturing |β_sin|+|β_cos| relative to |β_od|, so
+        debug bundles can track whether sin/cos collapses post-A
+        (candidate for removal) or remains material (genuine non-thermal
+        diurnal).  Pure logging — does not change behavior.
+        """
+        import logging
+        import random
+        rng = random.Random(2027)
+        dt = 900.0
+        n_obs = 200
+
+        obs = []
+        for i in range(n_obs):
+            od = 5.0 * math.sin(2 * math.pi * i / 96 - 0.3) + rng.gauss(0, 0.5)
+            y = 0.3 * od + rng.gauss(0, 0.05)
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=20.0 + y, current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={}, clamped=False,
+            ))
+        feature_order = ["intercept", "outdoor_delta", "sin_hour", "cos_hour"]
+
+        with caplog.at_level(
+            logging.DEBUG,
+            logger="custom_components.tasmota_irhvac.pi.batch_learning",
+        ):
+            result = weighted_least_squares(
+                obs, n_features=4, feature_order=feature_order,
+                model_inputs=[],
+            )
+        assert result is not None
+        assert any(
+            "A5 diagnostic" in r.getMessage()
+            and "|β_sin|+|β_cos|=" in r.getMessage()
+            for r in caplog.records
+        ), "Expected A5 sin/cos diagnostic in log records"
+
+    def test_a5_no_diagnostic_when_no_sin_cos_in_features(self, caplog):
+        """A5 diagnostic is silent when sin/cos aren't in feature_order."""
+        import logging
+        import random
+        rng = random.Random(11)
+        obs = []
+        for i in range(50):
+            od = rng.uniform(-5, 15)
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * 900,
+                hp_setpoint=20.0 + 0.3 * od, current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={}, clamped=False,
+            ))
+        feature_order = ["intercept", "outdoor_delta"]
+
+        with caplog.at_level(
+            logging.DEBUG,
+            logger="custom_components.tasmota_irhvac.pi.batch_learning",
+        ):
+            result = weighted_least_squares(
+                obs, n_features=2, feature_order=feature_order,
+                model_inputs=[],
+            )
+        assert result is not None
+        assert not any(
+            "A5 diagnostic" in r.getMessage()
+            for r in caplog.records
+        ), "A5 diagnostic should not fire without sin/cos in feature_order"
+
     def test_detect_lag_false_skips_outdoor_delta(self):
         """detect_lag=False skips outdoor_delta τ search (same as model_inputs)."""
         import random

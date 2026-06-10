@@ -3107,6 +3107,35 @@ def weighted_least_squares(
     # correlation structure).
     vif = _compute_vif_from_features(full_X, n, m_full)
 
+    # ── A5: sin/cos coefficient diagnostic ─────────────────────────────
+    # WLS family-B restructuring hypothesis (Hollick 2020 / Bacher-Madsen
+    # 2011 ancestry): pre-A1 the sin/cos pair absorbed missing T_out lag
+    # because outdoor_delta was instantaneous.  Post A1+A4 (outdoor_delta
+    # auto-τ + FWL re-pass), if |β_sin|+|β_cos| has collapsed toward zero
+    # then sin/cos were nuisance regressors mopping up the lag artifact
+    # (candidates for future removal); if they remain material then
+    # sin/cos encode genuine non-thermal diurnal (occupancy gain, solar
+    # entering before the building responds, etc).  This is DIAGNOSTIC
+    # ONLY — sin/cos stays in the feature set.  Logged as DEBUG so the
+    # ratio shows up in debug bundles without noisy INFO output.
+    if feature_order is not None:
+        try:
+            sin_idx = feature_order.index("sin_hour")
+            cos_idx = feature_order.index("cos_hour")
+        except ValueError:
+            sin_idx = cos_idx = -1
+        if 0 <= sin_idx < len(beta) and 0 <= cos_idx < len(beta):
+            beta_od = beta[1] if len(beta) > 1 else 0.0
+            sin_cos_mag = abs(beta[sin_idx]) + abs(beta[cos_idx])
+            ref_mag = abs(beta_od) if beta_od != 0.0 else 1.0
+            _LOGGER.debug(
+                "Lag-tau A5 diagnostic: |β_sin|+|β_cos|=%.4f, |β_od|=%.4f, "
+                "ratio=%.2f (>0.5 = sin/cos material; <0.1 = candidate "
+                "for removal post-A)",
+                sin_cos_mag, abs(beta_od),
+                sin_cos_mag / ref_mag,
+            )
+
     return BatchResult(
         n_total=len(observations),
         n_eligible=m_full,
