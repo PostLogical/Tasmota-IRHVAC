@@ -615,6 +615,94 @@ class TestTimeOfDayFeatures:
         assert mgr.n_model_inputs == 4
 
 
+class TestOutdoorDeltaLagFilter:
+    """WLS family-B restructuring A3: online outdoor_delta EMA filter.
+
+    Mirrors the model_input lag_tau behavior so OD enters the regression
+    pre-filtered the same way solar / heat_source do.  τ=0 is the
+    transparent default; non-zero τ is pushed by pi_controller after
+    detection confirmation.
+    """
+
+    def test_tau_zero_passes_raw_through(self):
+        """τ=0 (default) → raw OD passes through build_feature_vector."""
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        assert mgr.outdoor_delta_tau == 0.0
+        mgr.update_lag_filters(60.0, outdoor_delta_raw=5.0)
+        x = mgr.build_feature_vector(5.0)
+        assert x[1] == 5.0  # raw OD passed through
+
+    def test_tau_positive_seeds_filter_on_first_update(self):
+        """First update with τ > 0 seeds the EMA from the raw value
+        (avoids climbing out of 0.0 — matches batch _apply_ema_to_values).
+        """
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        mgr.outdoor_delta_tau = 3600.0  # 1h
+        mgr.update_lag_filters(900.0, outdoor_delta_raw=7.0)
+        assert mgr._outdoor_delta_filtered == 7.0
+        x = mgr.build_feature_vector(8.0)  # raw arg ignored — filter is primed
+        assert x[1] == 7.0
+
+    def test_tau_positive_ema_smooths_subsequent_updates(self):
+        """After seeding, EMA blends new raw OD with prior state."""
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        mgr.outdoor_delta_tau = 3600.0  # 1h
+        dt = 900.0  # 15 min
+        mgr.update_lag_filters(dt, outdoor_delta_raw=10.0)  # seed
+        mgr.update_lag_filters(dt, outdoor_delta_raw=14.0)  # step
+        alpha = 1.0 - math.exp(-dt / 3600.0)
+        expected = alpha * 14.0 + (1.0 - alpha) * 10.0
+        assert abs(mgr._outdoor_delta_filtered - expected) < 1e-9
+
+    def test_tau_change_at_runtime_takes_effect_on_next_update(self):
+        """Setting outdoor_delta_tau then calling update_lag_filters
+        switches the filter behavior — mimics pi_controller pushing a
+        confirmed smoothed τ from batch detection.
+        """
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        # Start τ=0, raw passthrough.
+        mgr.update_lag_filters(900.0, outdoor_delta_raw=5.0)
+        assert mgr._outdoor_delta_filtered == 5.0
+        # Apply τ via the smoothed-prior path (pi_controller).
+        mgr.outdoor_delta_tau = 7200.0  # 2h
+        mgr.update_lag_filters(900.0, outdoor_delta_raw=10.0)
+        # τ>0 path now active — EMA blends prior (5.0) with new (10.0).
+        alpha = 1.0 - math.exp(-900.0 / 7200.0)
+        expected = alpha * 10.0 + (1.0 - alpha) * 5.0
+        assert abs(mgr._outdoor_delta_filtered - expected) < 1e-9
+
+    def test_build_feature_vector_uses_filtered_when_tau_positive(self):
+        """When τ>0 and the filter is primed, build_feature_vector returns
+        the filtered OD regardless of the raw argument."""
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        mgr.outdoor_delta_tau = 1800.0  # 30 min
+        mgr.update_lag_filters(900.0, outdoor_delta_raw=6.0)  # seeded at 6.0
+        # Caller passes 100 — but the filtered state takes precedence.
+        x = mgr.build_feature_vector(100.0)
+        assert x[1] == 6.0
+
+    def test_build_feature_vector_passes_raw_when_filter_not_primed(self):
+        """If τ>0 but no update has primed the filter (cold-start before
+        first tick), build_feature_vector falls through to the raw arg."""
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        mgr.outdoor_delta_tau = 1800.0  # 30 min — not yet primed
+        assert mgr._outdoor_delta_filtered is None
+        x = mgr.build_feature_vector(5.0)
+        assert x[1] == 5.0  # raw arg used as fallback
+
+    def test_outdoor_delta_raw_none_skips_update(self):
+        """update_lag_filters with outdoor_delta_raw=None leaves the
+        OD filter state untouched (used at boot before outdoor_temp +
+        desired_temp are both available)."""
+        mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
+        mgr.outdoor_delta_tau = 1800.0
+        mgr.update_lag_filters(900.0, outdoor_delta_raw=10.0)
+        assert mgr._outdoor_delta_filtered == 10.0
+        mgr.update_lag_filters(900.0, outdoor_delta_raw=None)
+        # State unchanged
+        assert mgr._outdoor_delta_filtered == 10.0
+
+
 class TestFeatureLayout:
     """Direct tests for FeatureLayout / FeatureSpec accessors.
 

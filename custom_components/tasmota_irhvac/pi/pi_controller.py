@@ -1957,12 +1957,26 @@ class PIController:
                 else:
                     count = 1
                 self._detected_lag_tau_count[key_od] = count
-                _LOGGER.info(
-                    "%sAuto lag-tau tracked: outdoor_delta [%s] → %.0fs "
-                    "(%.0f min), %d consistent detections",
-                    self._log_prefix, mode_tag,
-                    tau_smoothed, tau_smoothed / 60, count,
-                )
+                # A3: after _TAU_CONFIRM_COUNT consistent detections,
+                # apply the smoothed τ to the online OD EMA in
+                # ModelInputManager (mirrors the model_input apply path
+                # below — same anti-thrashing semantics).
+                if count >= _TAU_CONFIRM_COUNT:
+                    self._inputs.outdoor_delta_tau = tau_smoothed
+                    _LOGGER.info(
+                        "%sAuto lag-tau applied: outdoor_delta [%s] → "
+                        "%.0fs (%.0f min), %d consistent detections",
+                        self._log_prefix, mode_tag,
+                        tau_smoothed, tau_smoothed / 60, count,
+                    )
+                else:
+                    _LOGGER.info(
+                        "%sAuto lag-tau tracked: outdoor_delta [%s] → %.0fs "
+                        "(%.0f min), %d/%d detections before applying",
+                        self._log_prefix, mode_tag,
+                        tau_smoothed, tau_smoothed / 60, count,
+                        _TAU_CONFIRM_COUNT,
+                    )
 
             for j, m_input in enumerate(self._model_inputs):
                 name = m_input.get("name", m_input.get("entity_id", ""))
@@ -5942,9 +5956,17 @@ class PIController:
             hp_setpoint_c=None,
         )
 
-        # Read model inputs and update lag filters (keeps filters warm)
+        # Read model inputs and update lag filters (keeps filters warm).
+        # A3: also EMA-update outdoor_delta when we have outdoor + desired
+        # so the online OD filter stays warm across observe-only ticks.
         self._read_model_input_values(current_c)
-        self._inputs.update_lag_filters(dt_seconds)
+        desired_c_warmup = self.desired_temp_celsius
+        od_raw_warmup = (
+            self._inputs.outdoor_temp - desired_c_warmup
+            if self._inputs.outdoor_temp is not None and desired_c_warmup is not None
+            else None
+        )
+        self._inputs.update_lag_filters(dt_seconds, outdoor_delta_raw=od_raw_warmup)
 
         # Feed grey-box buffer (HP-off passive observations are critical
         # for isolating ua_c — WLS buffer does NOT get these).
@@ -6020,8 +6042,15 @@ class PIController:
             )
 
         # Read model inputs and update lag filters
+        # A3: also EMA-update outdoor_delta when outdoor + desired available.
         self._read_model_input_values(current_c)
-        self._inputs.update_lag_filters(dt_seconds)
+        desired_c_clamped = self.desired_temp_celsius
+        od_raw_clamped = (
+            self._inputs.outdoor_temp - desired_c_clamped
+            if self._inputs.outdoor_temp is not None and desired_c_clamped is not None
+            else None
+        )
+        self._inputs.update_lag_filters(dt_seconds, outdoor_delta_raw=od_raw_clamped)
 
         # Grey-box buffer: HP is running so we get heating-mode data
         self._greybox_buffer.add(Observation(
@@ -6310,9 +6339,18 @@ class PIController:
             return False
         self._last_active_heating = is_heating
 
-        # Read model input values and update lag filters
+        # Read model input values and update lag filters.
+        # A3: also EMA-update outdoor_delta when outdoor + desired available
+        # so the online OD filter advances every tick.  Computed here so
+        # the build_feature_vector call further down sees the freshest
+        # filtered OD.
         self._read_model_input_values(current_c)
-        self._inputs.update_lag_filters(dt_seconds)
+        od_raw_tick = (
+            self._inputs.outdoor_temp - desired_c
+            if self._inputs.outdoor_temp is not None and desired_c is not None
+            else None
+        )
+        self._inputs.update_lag_filters(dt_seconds, outdoor_delta_raw=od_raw_tick)
 
         # ── Feedforward computation ──────────────────────────────────
         # Three branches:

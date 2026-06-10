@@ -166,6 +166,14 @@ class ModelInputManager:
         # delta_from_room at regression time using the observation's current_c.
         self._raw_for_obs: list[float] = [0.0] * len(model_inputs)
         self.outdoor_temp: float | None = None
+        # WLS family-B restructuring A3: outdoor_delta EMA state.
+        # τ starts at 0 (instantaneous OD); on confirmed detection the
+        # controller pushes a smoothed prior here, mirroring the
+        # model_input lag_tau confirmation path.  Filter state stays
+        # None until the first update so the EMA seeds cleanly from
+        # the first raw OD reading rather than from 0.0.
+        self.outdoor_delta_tau: float = 0.0
+        self._outdoor_delta_filtered: float | None = None
 
     @property
     def model_inputs(self) -> list[dict[str, Any]]:
@@ -295,8 +303,20 @@ class ModelInputManager:
                 return True
         return False
 
-    def update_lag_filters(self, dt_seconds: float) -> None:
-        """Apply exponential lag filters to model input values."""
+    def update_lag_filters(
+        self,
+        dt_seconds: float,
+        outdoor_delta_raw: float | None = None,
+    ) -> None:
+        """Apply exponential lag filters to model input values.
+
+        Also EMA-updates the outdoor_delta filter state when an
+        ``outdoor_delta_raw`` is provided and ``self.outdoor_delta_tau > 0``
+        (WLS family-B restructuring A3: input symmetry with solar /
+        heat_source pre-filtering).  Caller passes the raw delta computed
+        from ``outdoor_temp − desired_c``; the filtered value flows
+        through ``build_feature_vector`` when τ > 0.
+        """
         for i, m_input in enumerate(self._model_inputs):
             tau = float(m_input.get("lag_tau", 0))
             raw = self.values[i]
@@ -306,11 +326,42 @@ class ModelInputManager:
             else:
                 self.filtered[i] = raw
 
+        if outdoor_delta_raw is not None:
+            if self.outdoor_delta_tau > 0 and dt_seconds > 0:
+                # Seed the EMA from the first raw reading so the filtered
+                # value doesn't have to climb out of 0.0 (matches the
+                # batch-side ``_apply_ema_to_values`` initialization).
+                if self._outdoor_delta_filtered is None:
+                    self._outdoor_delta_filtered = outdoor_delta_raw
+                else:
+                    alpha_od = 1.0 - math.exp(-dt_seconds / self.outdoor_delta_tau)
+                    self._outdoor_delta_filtered = (
+                        alpha_od * outdoor_delta_raw
+                        + (1.0 - alpha_od) * self._outdoor_delta_filtered
+                    )
+            else:
+                # τ=0 → instantaneous; cache the raw value so consumers
+                # can read the most-recent OD without re-deriving.
+                self._outdoor_delta_filtered = outdoor_delta_raw
+
     def build_feature_vector(
         self, outdoor_delta: float, wall_time: float | None = None,
     ) -> list[float]:
-        """Build feature vector [1, outdoor_delta, inputs..., sin_hour, cos_hour]."""
-        x: list[float] = [1.0, outdoor_delta]
+        """Build feature vector [1, outdoor_delta, inputs..., sin_hour, cos_hour].
+
+        WLS family-B restructuring A3: when ``outdoor_delta_tau > 0`` and
+        the EMA state has been seeded by a prior ``update_lag_filters``,
+        the filtered OD is used in place of the raw ``outdoor_delta``
+        argument.  This keeps the online path symmetric with batch-side
+        pre-filtering (A1/A2) and with solar / heat_source EMA inputs.
+        Cold-start callers (boot, FF-only fallback, bumpless transfer
+        before a tick) pass the raw value and may not have a primed
+        filter state — in that case the raw passes through unchanged.
+        """
+        od = outdoor_delta
+        if self.outdoor_delta_tau > 0 and self._outdoor_delta_filtered is not None:
+            od = self._outdoor_delta_filtered
+        x: list[float] = [1.0, od]
         for i in range(len(self._model_inputs)):
             x.append(self.filtered[i])
         sin_h, cos_h = tod_features(wall_time)
