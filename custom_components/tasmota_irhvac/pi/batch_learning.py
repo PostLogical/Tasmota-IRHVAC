@@ -2802,6 +2802,81 @@ def weighted_least_squares(
             1 for row in input_values_by_obs if row[feat_idx] is not None
         )
 
+    # ── A4: FWL re-pass diagnostic for outdoor_delta ────────────────────
+    # The sequential ordering above runs outdoor_delta τ FIRST, then
+    # model_input τs.  A Gauss-Seidel re-pass repeats outdoor_delta's τ
+    # search WITH the model_inputs' now-filtered values as additional
+    # partialling features — the canonical FWL update when adding
+    # regressors after a first-pass estimate.  If the re-pass τ differs
+    # substantively from the first-pass τ_od (>30%, the same threshold
+    # the pi_controller smoother uses for "consistent" detections), the
+    # sequential approximation is hiding an order-dependence that
+    # warrants attention.  DIAGNOSTIC ONLY — we don't apply the re-pass
+    # τ (the plan's escalation path is joint N-D optimization via
+    # scipy.optimize.minimize, out of scope here).  Empirical logging
+    # tells us how often the re-pass would matter.
+    if detect_lag and od_tau_applied > 0 and m_inputs and _filtered_cache:
+        additional_cols: list[list[float | None]] = []
+        for feat_idx, m_input in enumerate(m_inputs):
+            entity_id = input_entity_ids[feat_idx]
+            if not entity_id:
+                continue
+            if entity_id in _filtered_cache:
+                col_vals = list(_filtered_cache[entity_id])
+            else:
+                col_vals = [
+                    o.raw_readings.get(entity_id) for o in base_eligible
+                ]
+            if m_input.get("delta_from_room"):
+                col_vals = [
+                    (v - o.current_c) if v is not None else None
+                    for v, o in zip(col_vals, base_eligible)
+                ]
+            additional_cols.append(col_vals)
+
+        if additional_cols:
+            # Reset X_base[:, 1] to raw OD for the re-pass so the τ search
+            # starts from the same baseline as the first pass (the first
+            # pass replaced col 1 with filtered_od).
+            for k in range(m_base):
+                X_base[k][1] = od_values[k] if od_values[k] is not None else 0.0
+            od_repass = _detect_optimal_tau(
+                base_eligible, y_base, w_base,
+                values_override=od_values,
+                base_X=X_base,
+                tod_cols=_tod_cols,
+                input_role="outdoor_delta",
+                additional_features=additional_cols,
+            )
+            if od_repass is not None and od_repass.accepted and not od_repass.boundary_hit:
+                rel_change = abs(od_repass.tau - od_tau_applied) / max(
+                    od_tau_applied, 1.0
+                )
+                if rel_change > 0.3:
+                    _LOGGER.info(
+                        "Lag-tau FWL re-pass diagnostic: outdoor_delta τ "
+                        "shifts from %.0fs (%.0f min) → %.0fs (%.0f min) "
+                        "when partialling against lagged model_inputs "
+                        "(|Δ|/τ = %.0f%% > 30%%).  Sequential pass kept; "
+                        "joint N-D optimization would resolve.",
+                        od_tau_applied, od_tau_applied / 60,
+                        od_repass.tau, od_repass.tau / 60,
+                        rel_change * 100.0,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Lag-tau FWL re-pass diagnostic: outdoor_delta τ "
+                        "stable at %.0fs (re-pass %.0fs, |Δ|/τ = %.0f%%)",
+                        od_tau_applied, od_repass.tau, rel_change * 100.0,
+                    )
+            # Restore X_base[:, 1] to the first-pass filtered_od for the
+            # downstream Phase 2 solve (must match what Phase 2 expects).
+            filtered_od_final = _filtered_cache.get("outdoor_delta")
+            if filtered_od_final is not None:
+                for k in range(m_base):
+                    if filtered_od_final[k] is not None:
+                        X_base[k][1] = float(filtered_od_final[k])
+
     held: set[int] = set()
     # Frozen features (from per-feature gating) are treated as held: batch
     # WLS is the sole coefficient estimator (online RLS removed in 4d7e77a),

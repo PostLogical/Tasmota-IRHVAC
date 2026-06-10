@@ -3215,6 +3215,151 @@ class TestWLSDetectedTau:
                 f"detected_tau; the smoothed prior would absorb the rail."
             )
 
+    def test_a4_fwl_repass_logs_diagnostic_when_tau_shifts(self, caplog):
+        """A4: when a Gauss-Seidel re-pass shifts τ_od >30%, an INFO log
+        notes the order-dependence.  When the shift is small (or no
+        active model_inputs / no first-pass τ to compare against), no
+        such log appears — the sequential pass is sufficient.
+
+        Drives the diagnostic by mocking ``_detect_optimal_tau`` to
+        return distinct τ values on the first-pass vs the re-pass
+        (distinguished by the presence of ``additional_features``).
+        """
+        import logging
+        from unittest.mock import patch as _patch
+        import custom_components.tasmota_irhvac.pi.batch_learning as bl
+
+        # Realistic diurnal OD + lagged solar so the first-pass τ_od
+        # interior-accepts (so od_tau_applied > 0 and the re-pass gate
+        # activates).
+        import random
+        rng = random.Random(2026)
+        dt = 900.0
+        n_obs = 200
+        raw_solar = [
+            max(0.0, math.sin(2 * math.pi * i / 96)) + rng.gauss(0, 0.05)
+            for i in range(n_obs)
+        ]
+        obs = []
+        for i in range(n_obs):
+            od = 5.0 * math.sin(2 * math.pi * i / 96 - 0.3)
+            y = 0.3 * od - 2.5 * raw_solar[i] + rng.gauss(0, 0.05)
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=20.0 + y, current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={"sensor.solar": raw_solar[i]},
+                clamped=False,
+            ))
+        model_inputs = [
+            {"entity_id": "sensor.solar", "name": "solar",
+             "input_role": "solar"},
+        ]
+        feature_order = [
+            "intercept", "outdoor_delta", "solar", "sin_hour", "cos_hour",
+        ]
+
+        # First-pass τ_od = 3600s; re-pass τ_od = 7200s → 100% shift.
+        def _stub_detect(*args, **kwargs):
+            role = kwargs.get("input_role")
+            is_repass = kwargs.get("additional_features") is not None
+            if role == "outdoor_delta":
+                tau = 7200.0 if is_repass else 3600.0
+                return bl.LagTauDiagnostic(
+                    tau=tau, tau_opt_raw=tau, bic_gain=20.0,
+                    bic_threshold=5.0, r2_improvement=0.2, beta_at_tau=0.3,
+                    n_eff=n_obs, accepted=True, reject_reason="",
+                    search_max_used=39600.0, boundary_hit=False,
+                )
+            # solar — accepted interior
+            return bl.LagTauDiagnostic(
+                tau=3600.0, tau_opt_raw=3600.0, bic_gain=50.0,
+                bic_threshold=5.0, r2_improvement=0.5, beta_at_tau=-2.5,
+                n_eff=n_obs, accepted=True, reject_reason="",
+                search_max_used=39600.0, boundary_hit=False,
+            )
+
+        with caplog.at_level(
+            logging.INFO,
+            logger="custom_components.tasmota_irhvac.pi.batch_learning",
+        ):
+            with _patch.object(bl, "_detect_optimal_tau", side_effect=_stub_detect):
+                result = weighted_least_squares(
+                    obs, n_features=5, feature_order=feature_order,
+                    model_inputs=model_inputs, detect_lag=True,
+                )
+            assert result is not None
+            assert any(
+                "FWL re-pass diagnostic: outdoor_delta τ shifts" in r.getMessage()
+                for r in caplog.records
+            ), "Expected re-pass shift diagnostic in log records"
+
+    def test_a4_fwl_repass_no_log_when_tau_stable(self, caplog):
+        """A4: a re-pass that lands within 30% of the first-pass τ logs
+        only at DEBUG level (no INFO noise on the steady-state case)."""
+        import logging
+        from unittest.mock import patch as _patch
+        import custom_components.tasmota_irhvac.pi.batch_learning as bl
+        import random
+
+        rng = random.Random(31337)
+        dt = 900.0
+        n_obs = 200
+        raw_solar = [
+            max(0.0, math.sin(2 * math.pi * i / 96)) + rng.gauss(0, 0.05)
+            for i in range(n_obs)
+        ]
+        obs = []
+        for i in range(n_obs):
+            od = 5.0 * math.sin(2 * math.pi * i / 96 - 0.3)
+            y = 0.3 * od - 2.5 * raw_solar[i] + rng.gauss(0, 0.05)
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=20.0 + y, current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={"sensor.solar": raw_solar[i]},
+                clamped=False,
+            ))
+        model_inputs = [
+            {"entity_id": "sensor.solar", "name": "solar",
+             "input_role": "solar"},
+        ]
+        feature_order = [
+            "intercept", "outdoor_delta", "solar", "sin_hour", "cos_hour",
+        ]
+
+        # First-pass and re-pass land at the same τ → stable.
+        def _stub_detect(*args, **kwargs):
+            role = kwargs.get("input_role")
+            if role == "outdoor_delta":
+                return bl.LagTauDiagnostic(
+                    tau=3600.0, tau_opt_raw=3600.0, bic_gain=20.0,
+                    bic_threshold=5.0, r2_improvement=0.2, beta_at_tau=0.3,
+                    n_eff=n_obs, accepted=True, reject_reason="",
+                    search_max_used=39600.0, boundary_hit=False,
+                )
+            return bl.LagTauDiagnostic(
+                tau=3600.0, tau_opt_raw=3600.0, bic_gain=50.0,
+                bic_threshold=5.0, r2_improvement=0.5, beta_at_tau=-2.5,
+                n_eff=n_obs, accepted=True, reject_reason="",
+                search_max_used=39600.0, boundary_hit=False,
+            )
+
+        with caplog.at_level(
+            logging.INFO,
+            logger="custom_components.tasmota_irhvac.pi.batch_learning",
+        ):
+            with _patch.object(bl, "_detect_optimal_tau", side_effect=_stub_detect):
+                result = weighted_least_squares(
+                    obs, n_features=5, feature_order=feature_order,
+                    model_inputs=model_inputs, detect_lag=True,
+                )
+            assert result is not None
+            assert not any(
+                "FWL re-pass diagnostic: outdoor_delta τ shifts" in r.getMessage()
+                for r in caplog.records
+            ), "Stable re-pass should not emit the >30% shift INFO log"
+
     def test_detect_lag_false_skips_outdoor_delta(self):
         """detect_lag=False skips outdoor_delta τ search (same as model_inputs)."""
         import random
@@ -3764,7 +3909,7 @@ class TestBoundaryHitJointFitGuard:
         # used as before the restructure).
         def _fake_tau(observations, y, w, entity_id=None, delta_from_room=False,
                       base_X=None, tod_cols=None, input_role=None,
-                      values_override=None):
+                      values_override=None, additional_features=None):
             if input_role == "outdoor_delta":
                 return bl.LagTauDiagnostic(
                     tau=0.0, tau_opt_raw=0.0, bic_gain=0.5, bic_threshold=5.0,
