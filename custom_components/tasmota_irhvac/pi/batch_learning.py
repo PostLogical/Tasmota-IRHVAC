@@ -494,6 +494,9 @@ def build_feature_vector_from_raw(
       falling back to ``desired_c`` for legacy v2 observations) — that is the
       signal the inner controller actually tracked, which is what closed-loop
       ID consistency requires (Forssell & Ljung 1999; Van den Hof-Schrama).
+      When ``filtered_overrides["outdoor_delta"]`` is provided, the filtered
+      value replaces the raw computation (WLS family-B restructure, A1 —
+      outdoor_delta auto-τ pre-filtering, Ljung Sys ID §14).
     - model inputs: raw_readings[entity_id], with delta_from_room adjustment
       if configured (entity_temp_c - current_c).  raw_readings stores °C
       absolute temps; the delta is computed here at batch time.
@@ -503,13 +506,19 @@ def build_feature_vector_from_raw(
     When ``filtered_overrides`` is provided, its values replace raw_readings
     for matching entity_ids.  Used by batch WLS to apply retrospective EMA
     filtering so the batch regression matches the online filtered signal.
+    The key ``"outdoor_delta"`` is reserved for the filtered outdoor_delta
+    override (not an entity_id — a derived column).
     """
     if obs.outdoor_temp_c is None:
         return None
 
+    od_raw = obs.outdoor_temp_c - obs.regressor_reference
+    od_override: float | None = None
+    if filtered_overrides is not None:
+        od_override = filtered_overrides.get("outdoor_delta")
     features: dict[str, float] = {
         "intercept": 1.0,
-        "outdoor_delta": obs.outdoor_temp_c - obs.regressor_reference,
+        "outdoor_delta": od_override if od_override is not None else od_raw,
     }
 
     for m_input in model_inputs:
@@ -588,6 +597,10 @@ _TAU_SEARCH_MAX_BY_ROLE: dict[str, float] = {
     "adjacent_zone": 39600.0, # 11h — was 4h (f61edd8); the per-role cap is
                               #       superseded — a >11h lag is excluded by the
                               #       guard, not pre-truncated by the rail (#115)
+    "outdoor_delta": 39600.0, # 11h — same identifiability ceiling as other slow
+                              #       exogenous regressors (WLS family-B
+                              #       restructure A1; Forssell-Ljung diurnal
+                              #       identifiability limit).
 }
 
 # Optimum lands within this fraction of either rail → flag as
@@ -657,29 +670,32 @@ class LagTauDiagnostic:
     stopping inside the search range, so the value is not informative."""
 
 
-def _apply_retrospective_ema(
-    observations: list[Observation],
-    entity_id: str,
+def _apply_ema_to_values(
+    values: list[float | None],
+    wall_times: list[float],
     tau_seconds: float,
 ) -> list[float | None]:
-    """Apply EMA filtering retrospectively across observations.
+    """Apply EMA filter to a values + wall_times list pair (pure function).
 
-    Sorts observations by wall_time and applies the same EMA formula as
-    the online path: alpha = 1 - exp(-dt/tau).  Returns a list parallel
-    to the input list with filtered values, or None where the entity_id
-    is missing from raw_readings.
+    Sorts internally by wall_time, applies the same EMA formula as the
+    online path: alpha = 1 - exp(-dt/tau).  Returns a list parallel to
+    the input ``values`` with filtered values, or None where the input
+    was None.
 
-    For tau <= 0, returns raw values (no filtering).
+    For tau <= 0, returns ``values`` unchanged.
+
+    Decoupled from the Observation schema so derived columns (e.g.
+    outdoor_delta = T_out - T_ref) can be filtered with the same logic
+    used for ``raw_readings`` lookups — see ``_apply_retrospective_ema``
+    for the entity_id-based wrapper.
     """
-    n = len(observations)
+    n = len(values)
     if n == 0:
         return []
 
-    # Build (original_index, wall_time, raw_value) sorted by wall_time
-    indexed: list[tuple[int, float, float | None]] = []
-    for i, obs in enumerate(observations):
-        val = obs.raw_readings.get(entity_id)
-        indexed.append((i, obs.wall_time, val))
+    indexed: list[tuple[int, float, float | None]] = [
+        (i, wall_times[i], values[i]) for i in range(n)
+    ]
     indexed.sort(key=lambda t: t[1])
 
     result: list[float | None] = [None] * n
@@ -695,7 +711,7 @@ def _apply_retrospective_ema(
 
     for orig_idx, wt, raw in indexed:
         if raw is None:
-            # Missing reading — propagate None, keep EMA state
+            # Missing value — propagate None, keep EMA state
             continue
 
         if ema_state is None:
@@ -714,22 +730,43 @@ def _apply_retrospective_ema(
     return result
 
 
+def _apply_retrospective_ema(
+    observations: list[Observation],
+    entity_id: str,
+    tau_seconds: float,
+) -> list[float | None]:
+    """Apply EMA to ``obs.raw_readings[entity_id]`` across observations.
+
+    Thin wrapper over ``_apply_ema_to_values`` that extracts the values
+    list from ``raw_readings`` first.  Used for model inputs (sensors)
+    where the value lives in the Observation schema.  For derived
+    columns like outdoor_delta, build the values list externally and
+    call ``_apply_ema_to_values`` directly.
+    """
+    values = [o.raw_readings.get(entity_id) for o in observations]
+    wall_times = [o.wall_time for o in observations]
+    return _apply_ema_to_values(values, wall_times, tau_seconds)
+
+
 def _detect_optimal_tau(
     observations: list[Observation],
     y_values: list[float],
     weights: list[float],
-    entity_id: str,
+    entity_id: str | None = None,
     delta_from_room: bool = False,
     base_X: list[list[float]] | None = None,
     tod_cols: list[tuple[float, float]] | None = None,
     input_role: str | None = None,
+    values_override: list[float | None] | None = None,
+    additional_features: list[list[float | None]] | None = None,
 ) -> LagTauDiagnostic | None:
     """Find the optimal EMA tau for a model input via joint regression sweep.
 
-    Builds X = [1, od, sin, cos, EMA(input, τ)] at candidate τ values
-    and picks the τ with lowest weighted RSS from the full joint regression.
-    This avoids the suppression problem where diurnal correlation between
-    solar and outdoor_delta hides the solar signal in partial residuals.
+    Builds X = [1, od, sin, cos, *additional_features, EMA(input, τ)] at
+    candidate τ values and picks the τ with lowest weighted RSS from the
+    full joint regression.  This avoids the suppression problem where
+    diurnal correlation between solar and outdoor_delta hides the solar
+    signal in partial residuals.
 
     Returns a ``LagTauDiagnostic`` carrying both the chosen τ and the
     BIC/R² evidence, or None when there's nothing to diagnose
@@ -737,18 +774,46 @@ def _detect_optimal_tau(
     return a diagnostic with ``accepted=False`` and ``tau=0`` so debug
     bundles can distinguish "BIC failed" from "below-floor snap".
 
+    Inputs:
+      - ``entity_id``: when set, the per-observation value is pulled from
+        ``obs.raw_readings[entity_id]`` (canonical model_input path).
+      - ``values_override``: when set, this list (parallel to
+        ``observations``) supplies the per-observation values directly,
+        bypassing ``raw_readings``.  Used for derived columns like
+        ``outdoor_delta = T_out − T_ref`` that aren't stored on the
+        Observation schema.  Exactly one of ``entity_id`` /
+        ``values_override`` must be provided.
+      - ``additional_features``: optional list of pre-filtered column
+        vectors (each parallel to ``observations``) to include as
+        extra columns in the joint regression.  Used by the A4
+        Gauss-Seidel re-pass to include OTHER inputs' already-detected
+        filters when re-detecting this input's τ — addresses the diurnal
+        collinearity between lagged outdoor_delta and solar that
+        causes β_solar to mis-allocate variance in the single-pass A1
+        search.  Each column may contain ``None`` entries; rows where
+        ANY additional feature is ``None`` are dropped from the joint.
+
     Uses scipy.optimize.minimize_scalar when available, else golden-section.
     """
     n = len(observations)
     if n < 10:
         return None
 
-    # Effective regression sample size: observations with a valid raw
-    # reading for this entity (eligibility is τ-invariant — the EMA
-    # cannot create a value where the raw is missing).
-    n_eff = sum(
-        1 for o in observations if o.raw_readings.get(entity_id) is not None
-    )
+    # Resolve the column values for this τ search.  Caller provides
+    # either an entity_id (lookup from raw_readings) or a pre-computed
+    # values list (derived columns).  See docstring.
+    if values_override is not None:
+        column_values: list[float | None] = list(values_override)
+    elif entity_id is not None:
+        column_values = [o.raw_readings.get(entity_id) for o in observations]
+    else:
+        return None
+    wall_times = [o.wall_time for o in observations]
+
+    # Effective regression sample size: observations with a valid value
+    # in the column (eligibility is τ-invariant — the EMA cannot create
+    # a value where the input is missing).
+    n_eff = sum(1 for v in column_values if v is not None)
     if n_eff < 10:
         return None
 
@@ -766,16 +831,40 @@ def _detect_optimal_tau(
             [o.current_c for o in observations], dtype=float,
         ) if delta_from_room else None
 
-    def _compute_rss(tau: float) -> float:
-        """Weighted RSS from joint regression y ~ [1, od, sin, cos, filtered_input]."""
-        filtered = _apply_retrospective_ema(observations, entity_id, tau)
+    # Additional-feature handling (A4 Gauss-Seidel re-pass): each column
+    # may contain None entries.  Pre-compute the row eligibility mask so
+    # _compute_rss can quickly drop rows missing any feature.
+    add_feats: list[list[float | None]] = additional_features or []
+    n_add = len(add_feats)
+    add_feats_np: list[Any] = []
+    add_feat_valid: list[bool] = [True] * n
+    if n_add > 0:
+        for col in add_feats:
+            if _NUMPY_AVAILABLE:
+                # Map None → NaN for the numpy path; the row-eligibility
+                # mask below drops these rows before the regression.
+                add_feats_np.append(np.asarray(
+                    [v if v is not None else float("nan") for v in col],
+                    dtype=float,
+                ))
+            for i in range(n):
+                if col[i] is None:
+                    add_feat_valid[i] = False
 
-        # Build rows for observations with valid filtered values
+    def _compute_rss(tau: float) -> float:
+        """Weighted RSS from joint regression
+        y ~ [1, od, sin, cos, *additional_features, filtered_input]."""
+        filtered = _apply_ema_to_values(column_values, wall_times, tau)
+
+        # Build rows for observations with valid filtered values AND
+        # valid additional features.
         rows: list[int] = []
         x_input: list[float] = []
         for i in range(n):
             val_f = filtered[i]
             if val_f is None:
+                continue
+            if n_add > 0 and not add_feat_valid[i]:
                 continue
             x_val = val_f
             if delta_from_room:
@@ -787,15 +876,19 @@ def _detect_optimal_tau(
         if m < 10:
             return float("inf")
 
+        p = 5 + n_add  # intercept, od, sin, cos, *add_feats, this_input
+
         if _np_path:
             # Fancy-indexed design matrix build — no per-row Python copy.
             rows_arr = np.asarray(rows, dtype=np.int64)
-            X = np.empty((m, 5))
+            X = np.empty((m, p))
             X[:, 0] = base_X_np[rows_arr, 0]   # intercept
             X[:, 1] = base_X_np[rows_arr, 1]   # outdoor_delta
             X[:, 2] = tod_cols_np[rows_arr, 0]  # sin
             X[:, 3] = tod_cols_np[rows_arr, 1]  # cos
-            X[:, 4] = np.asarray(x_input, dtype=float)
+            for ai, af_np in enumerate(add_feats_np):
+                X[:, 4 + ai] = af_np[rows_arr]
+            X[:, 4 + n_add] = np.asarray(x_input, dtype=float)
             y_arr = y_values_np[rows_arr]
             w_arr = weights_np[rows_arr]
             # Weighted least squares: scale rows by sqrt(w)
@@ -809,14 +902,16 @@ def _detect_optimal_tau(
             pred = Xw @ beta
             return float(np.sum((yw - pred) ** 2))
         else:
-            # Pure-Python 5-feature normal equations
-            p = 5
+            # Pure-Python normal equations
             XtWX = [[0.0] * p for _ in range(p)]
             XtWy = [0.0] * p
             for j, i in enumerate(rows):
                 od_i = base_X[i][1] if base_X else 0.0
                 s_i, c_i = tod_cols[i] if tod_cols else (0.0, 0.0)
-                row = [1.0, od_i, s_i, c_i, x_input[j]]
+                row = [1.0, od_i, s_i, c_i]
+                for af in add_feats:
+                    row.append(float(af[i]))  # type: ignore[arg-type]  # add_feat_valid guarantees not-None
+                row.append(x_input[j])
                 wi = weights[i]
                 for a in range(p):
                     XtWy[a] += row[a] * wi * y_values[i]
@@ -831,7 +926,10 @@ def _detect_optimal_tau(
             for j, i in enumerate(rows):
                 od_i = base_X[i][1] if base_X else 0.0
                 s_i, c_i = tod_cols[i] if tod_cols else (0.0, 0.0)
-                row = [1.0, od_i, s_i, c_i, x_input[j]]
+                row = [1.0, od_i, s_i, c_i]
+                for af in add_feats:
+                    row.append(float(af[i]))  # type: ignore[arg-type]
+                row.append(x_input[j])
                 pred = sum(beta_pp[a] * row[a] for a in range(p))
                 rss += weights[i] * (y_values[i] - pred) ** 2
             return rss
@@ -893,25 +991,30 @@ def _detect_optimal_tau(
     # Also compute residuals + weights at tau_opt for ESS computation
     # below (BIC test uses ESS in place of raw n_eff to honor the
     # autocorrelation-induced information collapse at fine cadence).
-    filtered = _apply_retrospective_ema(observations, entity_id, tau_opt)
+    filtered = _apply_ema_to_values(column_values, wall_times, tau_opt)
     rows_f: list[int] = []
     x_input_f: list[float] = []
     for i in range(n):
         val_f = filtered[i]
         if val_f is None:
             continue
+        if n_add > 0 and not add_feat_valid[i]:
+            continue
         x_val = val_f
         if delta_from_room:
             x_val = x_val - observations[i].current_c
         rows_f.append(i)
         x_input_f.append(x_val)
-    p = 5
+    p = 5 + n_add  # intercept, od, sin, cos, *add_feats, this_input
     XtWX_f = [[0.0] * p for _ in range(p)]
     XtWy_f = [0.0] * p
     for j, i in enumerate(rows_f):
         od_i = base_X[i][1] if base_X else 0.0
         s_i, c_i = tod_cols[i] if tod_cols else (0.0, 0.0)
-        row = [1.0, od_i, s_i, c_i, x_input_f[j]]
+        row = [1.0, od_i, s_i, c_i]
+        for af in add_feats:
+            row.append(float(af[i]))  # type: ignore[arg-type]  # add_feat_valid guarantees not-None
+        row.append(x_input_f[j])
         wi = weights[i]
         for a in range(p):
             XtWy_f[a] += row[a] * wi * y_values[i]
@@ -920,7 +1023,8 @@ def _detect_optimal_tau(
     for a in range(p):
         XtWX_f[a][a] += 1e-6
     beta_f = _solve_symmetric(XtWX_f, XtWy_f, p)
-    beta_input = beta_f[4] if beta_f else 0.0
+    # The input-being-searched is always the LAST column of the joint.
+    beta_input = beta_f[p - 1] if beta_f else 0.0
 
     # ESS-substituted BIC: replace raw n_eff with ESS computed from the
     # tau_opt-fitted residuals.  Schwarz 1978 BIC assumes IID errors;
@@ -937,7 +1041,10 @@ def _detect_optimal_tau(
         for j, i in enumerate(rows_f):
             od_i = base_X[i][1] if base_X else 0.0
             s_i, c_i = tod_cols[i] if tod_cols else (0.0, 0.0)
-            row = [1.0, od_i, s_i, c_i, x_input_f[j]]
+            row = [1.0, od_i, s_i, c_i]
+            for af in add_feats:
+                row.append(float(af[i]))  # type: ignore[arg-type]
+            row.append(x_input_f[j])
             pred = sum(beta_f[a] * row[a] for a in range(p))
             resid_f[j] = y_values[i] - pred
             w_f[j] = weights[i]
@@ -2468,19 +2575,87 @@ def weighted_least_squares(
     # Per-entity filtered values: entity_id → list[float|None] parallel to base_eligible
     _filtered_cache: dict[str, list[float | None]] = {}
 
-    if detect_lag and m_inputs:
-        # Auto lag-tau via joint regression sweep.  For each model input,
-        # build X = [1, od, sin, cos, EMA(input, τ)] at candidate τ values
-        # and pick the τ with lowest weighted RSS.  This is the profile
-        # likelihood approach — the full joint regression naturally handles
-        # diurnal correlation without needing separate FWL partialling.
+    if detect_lag:
+        # Auto lag-tau via joint regression sweep.  Each input's τ search
+        # builds X = [1, od, sin, cos, EMA(input, τ)] at candidate τ
+        # values and picks the τ with lowest weighted RSS.  This is the
+        # profile likelihood approach — the full joint regression
+        # naturally handles diurnal correlation without needing separate
+        # FWL partialling.
         #
-        # Uses numpy when available (np.linalg.lstsq is ~100× faster than
-        # pure-Python normal equations for the ~200×5 matrices involved).
+        # Uses numpy when available (np.linalg.lstsq is ~100× faster
+        # than pure-Python normal equations for the ~200×5 matrices).
         _tod_cols: list[tuple[float, float]] = [
             tod_features(base_eligible[k].wall_time) for k in range(m_base)
         ]
 
+        # ── outdoor_delta τ search FIRST (A1, WLS family-B restructure) ──
+        # outdoor_delta is the universal base regressor; per the
+        # restructuring plan it gets the same auto-τ treatment as
+        # solar/heat_source/adjacent_zone (Ljung Sys ID §14 pre-filter
+        # doctrine).  Sequential ordering: detect τ_od first, then
+        # subsequent model_input τ searches use the lagged outdoor_delta
+        # as their FWL partialling base — input symmetry across all
+        # slow exogenous regressors.
+        #
+        # Architectural invariant 1 (project_wls_family_b_restructuring):
+        # outdoor_delta is computed at fit time from raw observation
+        # fields, never stored on the Observation schema.
+        od_values: list[float | None] = [
+            o.outdoor_temp_c - o.regressor_reference  # type: ignore[operator]
+            for o in base_eligible
+        ]
+        wall_times_od = [o.wall_time for o in base_eligible]
+        od_tau_result = _detect_optimal_tau(
+            base_eligible, y_base, w_base,
+            values_override=od_values,
+            base_X=X_base,
+            tod_cols=_tod_cols,
+            input_role="outdoor_delta",
+        )
+        if od_tau_result is not None:
+            detected_tau_diagnostics["outdoor_delta"] = od_tau_result
+            if od_tau_result.accepted and not od_tau_result.boundary_hit:
+                # Interior accept: a real identifiable τ.  Apply the
+                # filtered outdoor_delta to subsequent τ searches
+                # (replace column 1 of X_base) AND to the Phase-3 main
+                # regression (via _filtered_cache).
+                detected_tau["outdoor_delta"] = od_tau_result.tau
+                _LOGGER.info(
+                    "Lag-tau detection: outdoor_delta τ=%.0fs (%.0f min), "
+                    "R²_improvement=%.3f, β=%.3f, BIC gain=%.2f (>%.2f)",
+                    od_tau_result.tau, od_tau_result.tau / 60,
+                    od_tau_result.r2_improvement, od_tau_result.beta_at_tau,
+                    od_tau_result.bic_gain, od_tau_result.bic_threshold,
+                )
+                filtered_od = _apply_ema_to_values(
+                    od_values, wall_times_od, od_tau_result.tau,
+                )
+                _filtered_cache["outdoor_delta"] = filtered_od
+                for k in range(m_base):
+                    if filtered_od[k] is not None:
+                        X_base[k][1] = float(filtered_od[k])
+            elif od_tau_result.accepted and od_tau_result.boundary_hit:
+                # Boundary_hit: τ pinned at the search rail, the Raue
+                # 2009 / Reynders 2014 / [[feedback_rails_are_diagnosis]]
+                # signal that data lacks information to identify τ_od
+                # in this regime.  The rail value is NOT a real estimate;
+                # using it would apply a non-identifiable lag (here 11h,
+                # the Forssell-Ljung diurnal identifiability ceiling) to
+                # the regression, which causes the controller to track
+                # a stale outdoor signal and degrades comfort.  Fall back
+                # to raw outdoor_delta (τ=0 in this batch), keep the
+                # diagnostic for operator visibility.  A2 will replace
+                # this with the smoothed prior τ from earlier batches.
+                _LOGGER.warning(
+                    "Lag-tau detection: outdoor_delta τ=%.0fs railed at "
+                    "search ceiling (boundary_hit, non-identifiable per "
+                    "Forssell-Ljung / Reynders) — using raw outdoor_delta "
+                    "for this batch (A2 will use smoothed prior)",
+                    od_tau_result.tau,
+                )
+
+        # ── Model input τ searches (using lagged outdoor_delta if accepted) ──
         for m_input in m_inputs:
             entity_id = m_input.get("entity_id", "")
             name = m_input.get("name", entity_id)
