@@ -611,6 +611,18 @@ _TAU_BOUNDARY_FRACTION = 0.05
 # spacing (~15 min) are indistinguishable from noise — snap to 0.
 _TAU_MIN_MEANINGFUL = 600.0  # 10 minutes
 
+# Cold-start τ for outdoor_delta when no prior smoothed estimate exists
+# and the BIC sweep on this batch did not produce an interior accept
+# (boundary_hit or bic_failed).  4h is central in the 2R2C fast-mode
+# range (~3-8h for residential air-coupled coupling), well below the
+# Forssell-Ljung 11h diurnal identifiability ceiling.  Rationale per
+# WLS family-B restructuring A2: NEVER fall back to τ=0 — that re-
+# introduces the asymmetric "T_out is instantaneous while other slow
+# exogenous regressors are pre-filtered" form A1 was correcting.  Use
+# the smoothed prior from earlier batches first; this cold-start only
+# fires when no prior exists.  See [[feedback_rails_are_diagnosis]].
+_OUTDOOR_DELTA_COLD_START_TAU_S = 14400.0  # 4 hours
+
 # Acceptance is via BIC test (Schwarz, 1978): accept τ if
 # n·log(RSS_0/RSS_τ) > log(n), i.e. ΔBIC < 0 for one extra parameter.
 # References: Ljung, "System Identification" §16.4; Söderström & Stoica
@@ -2480,6 +2492,7 @@ def weighted_least_squares(
     model_inputs: list[dict[str, Any]] | None = None,
     frozen_features: set[int] | None = None,
     detect_lag: bool = True,
+    outdoor_delta_prior_tau: float | None = None,
 ) -> BatchResult | None:
     """Run weighted least squares on physical observations.
 
@@ -2613,13 +2626,30 @@ def weighted_least_squares(
             tod_cols=_tod_cols,
             input_role="outdoor_delta",
         )
+        # Fallback τ for boundary_hit / BIC-failed / no-result cases.
+        # Smoothed prior from earlier batches first (caller passes it
+        # via outdoor_delta_prior_tau); cold-start 4h otherwise.  NEVER
+        # τ=0 — see _OUTDOOR_DELTA_COLD_START_TAU_S rationale.
+        od_fallback_tau: float = (
+            outdoor_delta_prior_tau
+            if outdoor_delta_prior_tau is not None and outdoor_delta_prior_tau > 0
+            else _OUTDOOR_DELTA_COLD_START_TAU_S
+        )
+        od_fallback_source: str = (
+            "smoothed prior"
+            if outdoor_delta_prior_tau is not None and outdoor_delta_prior_tau > 0
+            else "cold-start (4h)"
+        )
+
+        # Decide the τ to apply this batch.  Apply tau = 0 means raw od.
+        od_tau_applied: float = 0.0
         if od_tau_result is not None:
             detected_tau_diagnostics["outdoor_delta"] = od_tau_result
             if od_tau_result.accepted and not od_tau_result.boundary_hit:
-                # Interior accept: a real identifiable τ.  Apply the
-                # filtered outdoor_delta to subsequent τ searches
-                # (replace column 1 of X_base) AND to the Phase-3 main
-                # regression (via _filtered_cache).
+                # Interior accept: a real identifiable τ.  Promote to
+                # `detected_tau` (the only path that updates the
+                # smoothed prior in pi_controller — anti-thrashing).
+                od_tau_applied = od_tau_result.tau
                 detected_tau["outdoor_delta"] = od_tau_result.tau
                 _LOGGER.info(
                     "Lag-tau detection: outdoor_delta τ=%.0fs (%.0f min), "
@@ -2628,32 +2658,66 @@ def weighted_least_squares(
                     od_tau_result.r2_improvement, od_tau_result.beta_at_tau,
                     od_tau_result.bic_gain, od_tau_result.bic_threshold,
                 )
-                filtered_od = _apply_ema_to_values(
-                    od_values, wall_times_od, od_tau_result.tau,
-                )
-                _filtered_cache["outdoor_delta"] = filtered_od
-                for k in range(m_base):
-                    if filtered_od[k] is not None:
-                        X_base[k][1] = float(filtered_od[k])
             elif od_tau_result.accepted and od_tau_result.boundary_hit:
-                # Boundary_hit: τ pinned at the search rail, the Raue
-                # 2009 / Reynders 2014 / [[feedback_rails_are_diagnosis]]
-                # signal that data lacks information to identify τ_od
-                # in this regime.  The rail value is NOT a real estimate;
-                # using it would apply a non-identifiable lag (here 11h,
-                # the Forssell-Ljung diurnal identifiability ceiling) to
-                # the regression, which causes the controller to track
-                # a stale outdoor signal and degrades comfort.  Fall back
-                # to raw outdoor_delta (τ=0 in this batch), keep the
-                # diagnostic for operator visibility.  A2 will replace
-                # this with the smoothed prior τ from earlier batches.
+                # Boundary_hit: rail at search ceiling.  Raue 2009 /
+                # Reynders 2014 / [[feedback_rails_are_diagnosis]]:
+                # data lacks information to identify τ_od in this
+                # regime.  Use the fallback (smoothed prior or 4h
+                # cold-start) rather than the rail value or τ=0 —
+                # τ=0 re-introduces the A1 asymmetry, and the rail
+                # value is non-identifiable.  The smoothed prior is
+                # NOT updated by this batch (it only updates on the
+                # interior-accept branch above), so persistent rails
+                # don't pollute the prior.
+                od_tau_applied = od_fallback_tau
                 _LOGGER.warning(
-                    "Lag-tau detection: outdoor_delta τ=%.0fs railed at "
-                    "search ceiling (boundary_hit, non-identifiable per "
-                    "Forssell-Ljung / Reynders) — using raw outdoor_delta "
-                    "for this batch (A2 will use smoothed prior)",
-                    od_tau_result.tau,
+                    "Lag-tau detection: outdoor_delta railed at search "
+                    "ceiling τ=%.0fs (non-identifiable in this regime per "
+                    "Forssell-Ljung / Reynders) — applying %s τ=%.0fs "
+                    "(%.1fh) for this batch; smoothed prior NOT updated.",
+                    od_tau_result.tau, od_fallback_source,
+                    od_tau_applied, od_tau_applied / 3600,
                 )
+            else:
+                # BIC failed (accepted=False): the τ sweep did not find
+                # a τ that beats τ=0 by the BIC margin.  This can be a
+                # genuinely flat residual landscape (no lag identifiable),
+                # or a low-information batch.  Apply the fallback so the
+                # form stays symmetric with solar / heat_source rather
+                # than silently reverting to τ=0; smoothed prior NOT
+                # updated (same anti-thrashing as boundary_hit).
+                od_tau_applied = od_fallback_tau
+                _LOGGER.info(
+                    "Lag-tau detection: outdoor_delta BIC-rejected "
+                    "(τ_opt=%.0fs, BIC gain=%.2f < %.2f) — applying %s "
+                    "τ=%.0fs (%.1fh) for this batch; smoothed prior NOT "
+                    "updated.",
+                    od_tau_result.tau_opt_raw, od_tau_result.bic_gain,
+                    od_tau_result.bic_threshold, od_fallback_source,
+                    od_tau_applied, od_tau_applied / 3600,
+                )
+        else:
+            # _detect_optimal_tau returned None (insufficient data or
+            # degenerate fit).  Same fallback policy.
+            od_tau_applied = od_fallback_tau
+            _LOGGER.info(
+                "Lag-tau detection: outdoor_delta sweep produced no "
+                "result — applying %s τ=%.0fs (%.1fh) for this batch.",
+                od_fallback_source, od_tau_applied, od_tau_applied / 3600,
+            )
+
+        # Apply the chosen τ to X_base (so subsequent τ searches see the
+        # lagged outdoor_delta) and to _filtered_cache (Phase-3 main
+        # regression).  τ=0 here would be a bug — see above — so we
+        # always have a positive τ in the fallback paths.
+        if od_tau_applied > 0:
+            filtered_od = _apply_ema_to_values(
+                od_values, wall_times_od, od_tau_applied,
+            )
+            _filtered_cache["outdoor_delta"] = filtered_od
+            for k in range(m_base):
+                if filtered_od[k] is not None:
+                    X_base[k][1] = float(filtered_od[k])
 
         # ── Model input τ searches (using lagged outdoor_delta if accepted) ──
         for m_input in m_inputs:

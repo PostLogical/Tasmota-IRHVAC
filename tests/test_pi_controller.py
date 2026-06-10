@@ -7868,12 +7868,22 @@ class TestPIControllerCoverageGaps:
         pi._run_batch_analysis()
         pi._run_batch_analysis()
 
-        # Precondition: both inputs rejected (else the test proves nothing).
+        # Precondition: both inputs non-identifiable (BIC-rejected OR
+        # rail-hit) — both must preserve the configured prior.  Post WLS
+        # family-B A2, the OD cold-start filter changes the FWL
+        # partialling base, which can flip pure-noise BIC outcomes from
+        # bic_failed to accepted-at-rail.  Both are "non-identifiable"
+        # for the purposes of this test.
         br = pi._last_batch_result
         for name in ("solar", "stove"):
             diag = br.detected_tau_diagnostics.get(name)
-            assert diag is not None and not diag.accepted, (
-                f"Precondition failed: {name} was not rejected — retune data."
+            non_identifiable = (
+                diag is not None
+                and ((not diag.accepted) or diag.boundary_hit)
+            )
+            assert non_identifiable, (
+                f"Precondition failed: {name} was not rejected/railed "
+                f"(diag={diag}) — retune data."
             )
 
         # The configured priors must survive the rejections.

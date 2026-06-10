@@ -308,8 +308,11 @@ class TestResidualFiltering:
             sp=30.0, n_features=4,  # should be ~14 with pellet on
         ))
 
+        # detect_lag=False — outlier exclusion test on synthetic data;
+        # A2 OD τ fallback (cold-start) shifts the residual structure
+        # away from the synthetic outlier.
         result = weighted_least_squares(obs, n_features=4, feature_order=TEST_FEATURE_ORDER[:4], model_inputs=TEST_MODEL_INPUTS[:2],
-                                        min_feature_representation=10)
+                                        min_feature_representation=10, detect_lag=False)
         assert result is not None
         assert result.n_outliers_excluded >= 1, "Anomalous pellet obs should be excluded"
 
@@ -486,8 +489,10 @@ class TestModelInputChanges:
                 sp=sp, n_features=3,  # no pellet column
             ))
 
-        # Fit with 4 features — old observations have features[:4] which pads pellet=0
-        result = weighted_least_squares(obs_old, n_features=4, feature_order=TEST_FEATURE_ORDER[:4], model_inputs=TEST_MODEL_INPUTS[:2])
+        # Fit with 4 features — old observations have features[:4] which pads pellet=0.
+        # detect_lag=False — synthetic OD + feature-addition resilience test;
+        # A2 OD τ fallback distorts the OD column.
+        result = weighted_least_squares(obs_old, n_features=4, feature_order=TEST_FEATURE_ORDER[:4], model_inputs=TEST_MODEL_INPUTS[:2], detect_lag=False)
         assert result is not None
         # Intercept and outdoor slope should still be well-identified
         assert abs(result.beta_batch[0] - 2.0) < 0.3

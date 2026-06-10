@@ -1371,12 +1371,21 @@ class PIController:
         # Partial model: frozen features held (excluded from this WLS fit).
         # Coefficients from this run get applied via compute_blended_update.
         frozen_set = self._get_frozen_feature_set(rls)
+        # WLS family-B restructuring A2: pass the smoothed outdoor_delta τ
+        # prior into WLS so boundary_hit / BIC-failed batches fall back to
+        # the prior (or 4h cold-start) rather than τ=0.  Key matches the
+        # online τ-application path below: "outdoor_delta:{mode_tag}".
+        mode_tag_for_prior = "heat" if is_heating else "cool"
+        od_prior_tau: float | None = self._detected_lag_tau.get(
+            f"outdoor_delta:{mode_tag_for_prior}"
+        )
         result = weighted_least_squares(
             observations, n_features=rls.n, current_beta=current_phys,
             room_rate_threshold=0.02, min_observations=20,
             feature_order=self._feature_order,
             model_inputs=self._inputs.model_inputs,
             frozen_features=frozen_set,
+            outdoor_delta_prior_tau=od_prior_tau,
         )
         if result is None:
             _LOGGER.debug(
@@ -1925,9 +1934,59 @@ class PIController:
         _TAU_CONFIRM_COUNT = 2  # detections needed before applying
         mode_tag = "heat" if is_heating else "cool"
         if result.detected_tau:
+            # WLS family-B restructuring A2: outdoor_delta participates in
+            # the smoothed-τ tracking even though it's not a configured
+            # model_input.  Detection only flows into result.detected_tau
+            # on interior accepts (boundary_hit and BIC-failed batches do
+            # NOT write to detected_tau — anti-thrashing), so this update
+            # path is safe by construction.
+            if "outdoor_delta" in result.detected_tau:
+                key_od = f"outdoor_delta:{mode_tag}"
+                tau_new = result.detected_tau["outdoor_delta"]
+                tau_old = self._detected_lag_tau.get(key_od)
+                if tau_old is None:
+                    tau_smoothed = tau_new
+                else:
+                    tau_smoothed = _TAU_SMOOTH_ALPHA * tau_new + (1 - _TAU_SMOOTH_ALPHA) * tau_old
+                self._detected_lag_tau[key_od] = tau_smoothed
+                count = self._detected_lag_tau_count.get(key_od, 0)
+                if tau_old is None or tau_old < 60:
+                    count += 1
+                elif abs(tau_new - tau_old) / max(tau_old, 1.0) < 0.3:
+                    count += 1
+                else:
+                    count = 1
+                self._detected_lag_tau_count[key_od] = count
+                _LOGGER.info(
+                    "%sAuto lag-tau tracked: outdoor_delta [%s] → %.0fs "
+                    "(%.0f min), %d consistent detections",
+                    self._log_prefix, mode_tag,
+                    tau_smoothed, tau_smoothed / 60, count,
+                )
+
             for j, m_input in enumerate(self._model_inputs):
                 name = m_input.get("name", m_input.get("entity_id", ""))
                 if name not in result.detected_tau:
+                    continue
+                # Rails-as-diagnosis (Reynders 2014 /
+                # [[feedback_rails_are_diagnosis]]): a boundary_hit τ is
+                # a rail value at the identifiability ceiling, not a
+                # real estimate.  Tracking it would let rails pollute
+                # the smoothed prior and eventually clobber the
+                # configured ``lag_tau`` (the count-based confirmation
+                # accepts repeated rail-hits as "consistent").  Skip
+                # boundary_hit detections here — the diagnostic
+                # remains visible in BatchResult for observability.
+                # This mirrors the A1 treatment of outdoor_delta.
+                diag = result.detected_tau_diagnostics.get(name)
+                if diag is not None and diag.boundary_hit:
+                    _LOGGER.info(
+                        "%sAuto lag-tau skipped (rail): %s [%s] τ=%.0fs "
+                        "(boundary_hit, non-identifiable) — smoothed "
+                        "prior NOT updated.",
+                        self._log_prefix, name, mode_tag,
+                        result.detected_tau[name],
+                    )
                     continue
                 tau_new = result.detected_tau[name]
                 key = f"{name}:{mode_tag}"

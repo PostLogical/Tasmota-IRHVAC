@@ -2996,6 +2996,225 @@ class TestWLSDetectedTau:
         assert "outdoor_delta" in result.detected_tau
         assert result.detected_tau["outdoor_delta"] == diag.tau
 
+    def test_outdoor_delta_prior_tau_applied_on_bic_rejection(self):
+        """A2: when outdoor_delta τ BIC-rejects on a batch, the smoothed
+        prior τ passed by the caller is applied to the OD column, NOT
+        τ=0.  This preserves input symmetry (Ljung §14): OD never falls
+        back to raw alongside pre-filtered solar / heat_source.
+
+        Verified via β_od shift: the final joint solve uses the
+        filtered OD column, so a different prior τ → different EMA
+        smoothing → measurably different β_od.  (Requires at least one
+        model_input so the joint solve runs; with model_inputs=[] the
+        no-active-inputs short-circuit returns the early-base β
+        computed against raw OD.)
+        """
+        import random
+        rng = random.Random(42)
+        dt = 900.0
+        n_obs = 200
+
+        # Noise-OD so BIC rejects.  Add a small model_input so the
+        # joint solve runs and sees the filtered OD.
+        obs = []
+        for i in range(n_obs):
+            od = rng.uniform(-5, 15)
+            solar = rng.uniform(0.0, 1.0)
+            y = 0.3 * od + 0.05 * solar + rng.gauss(0, 0.05)
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=20.0 + y, current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={"sensor.solar": solar}, clamped=False,
+            ))
+        model_inputs = [
+            {"entity_id": "sensor.solar", "name": "solar",
+             "input_role": "solar", "lag_tau": 0.0},
+        ]
+        feature_order = [
+            "intercept", "outdoor_delta", "solar", "sin_hour", "cos_hour",
+        ]
+
+        result_no_prior = weighted_least_squares(
+            obs, n_features=5, feature_order=feature_order,
+            model_inputs=model_inputs,
+        )
+        result_with_prior = weighted_least_squares(
+            obs, n_features=5, feature_order=feature_order,
+            model_inputs=model_inputs,
+            outdoor_delta_prior_tau=8 * 3600.0,  # 8h prior, distinct from 4h cold-start
+        )
+        assert result_no_prior is not None
+        assert result_with_prior is not None
+        # Diagnostic on both must record BIC rejection for the test
+        # premise to hold.
+        diag_no = result_no_prior.detected_tau_diagnostics["outdoor_delta"]
+        diag_with = result_with_prior.detected_tau_diagnostics["outdoor_delta"]
+        assert not diag_no.accepted or diag_no.boundary_hit
+        assert not diag_with.accepted or diag_with.boundary_hit
+        # Different applied τ (4h cold-start vs 8h prior) → different OD
+        # column passed to the joint solve → β_od differs measurably.
+        beta_no = result_no_prior.beta_batch[1]
+        beta_with = result_with_prior.beta_batch[1]
+        assert abs(beta_no - beta_with) > 1e-3, (
+            f"Prior τ should change applied OD EMA → β_od, but β_od matched "
+            f"(no_prior={beta_no:.4f}, with_prior={beta_with:.4f}); "
+            f"A2 fallback path not engaging in the joint solve."
+        )
+
+    def test_outdoor_delta_cold_start_used_when_no_prior(self):
+        """A2: with no prior τ and BIC-rejected detection, the 4h
+        cold-start fallback is applied — NOT τ=0.  Verified via β_od
+        identity when an explicit prior matches the cold-start value.
+        """
+        import random
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            _OUTDOOR_DELTA_COLD_START_TAU_S,
+        )
+        rng = random.Random(99)
+        dt = 900.0
+        n_obs = 200
+
+        obs = []
+        for i in range(n_obs):
+            od = rng.uniform(-5, 15)
+            solar = rng.uniform(0.0, 1.0)
+            y = 0.3 * od + 0.05 * solar + rng.gauss(0, 0.05)
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=20.0 + y, current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={"sensor.solar": solar}, clamped=False,
+            ))
+        model_inputs = [
+            {"entity_id": "sensor.solar", "name": "solar",
+             "input_role": "solar", "lag_tau": 0.0},
+        ]
+        feature_order = [
+            "intercept", "outdoor_delta", "solar", "sin_hour", "cos_hour",
+        ]
+
+        # No prior → A2 cold-start (4h).
+        result_cold = weighted_least_squares(
+            obs, n_features=5, feature_order=feature_order,
+            model_inputs=model_inputs,
+        )
+        # Explicit prior matching cold-start → same applied τ → same β_od.
+        result_explicit = weighted_least_squares(
+            obs, n_features=5, feature_order=feature_order,
+            model_inputs=model_inputs,
+            outdoor_delta_prior_tau=_OUTDOOR_DELTA_COLD_START_TAU_S,
+        )
+        assert result_cold is not None
+        assert result_explicit is not None
+        diag_cold = result_cold.detected_tau_diagnostics["outdoor_delta"]
+        diag_explicit = result_explicit.detected_tau_diagnostics["outdoor_delta"]
+        assert not diag_cold.accepted or diag_cold.boundary_hit
+        assert not diag_explicit.accepted or diag_explicit.boundary_hit
+        # Same applied τ → identical β_od (within floating-point ε).
+        assert abs(result_cold.beta_batch[1] - result_explicit.beta_batch[1]) < 1e-10
+
+    def test_outdoor_delta_interior_accept_ignores_prior(self):
+        """A2: when OD τ interior-accepts, the prior is NOT used — the
+        accepted τ flows through, the prior only matters as fallback.
+        """
+        import random
+        rng = random.Random(987)
+        tau_true = 7200.0
+        dt = 900.0
+        n_obs = 250
+
+        raw_od = [
+            5.0 * math.sin(2 * math.pi * i / 96) + rng.gauss(0, 0.2)
+            for i in range(n_obs)
+        ]
+        lagged = [raw_od[0]]
+        for i in range(1, n_obs):
+            alpha = 1 - math.exp(-dt / tau_true)
+            lagged.append(alpha * raw_od[i] + (1 - alpha) * lagged[-1])
+
+        obs = []
+        for i in range(n_obs):
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=22.0 + (-0.4) * lagged[i] + rng.gauss(0, 0.03),
+                current_c=22.0, desired_c=22.0,
+                outdoor_temp_c=22.0 + raw_od[i], room_rate=0.005,
+                raw_readings={}, clamped=False,
+            ))
+
+        result_no_prior = weighted_least_squares(
+            obs, n_features=4,
+            feature_order=["intercept", "outdoor_delta", "sin_hour", "cos_hour"],
+            model_inputs=[],
+        )
+        result_with_prior = weighted_least_squares(
+            obs, n_features=4,
+            feature_order=["intercept", "outdoor_delta", "sin_hour", "cos_hour"],
+            model_inputs=[],
+            outdoor_delta_prior_tau=18 * 3600.0,  # very different prior
+        )
+        assert result_no_prior is not None
+        assert result_with_prior is not None
+        # Both interior-accept the same τ since the data has a real lag.
+        diag_no = result_no_prior.detected_tau_diagnostics["outdoor_delta"]
+        diag_with = result_with_prior.detected_tau_diagnostics["outdoor_delta"]
+        assert diag_no.accepted and not diag_no.boundary_hit
+        assert diag_with.accepted and not diag_with.boundary_hit
+        # Prior doesn't influence the accepted τ → β_od is identical.
+        assert abs(result_no_prior.beta_batch[1] - result_with_prior.beta_batch[1]) < 1e-10
+        # The prior also is NOT pushed into detected_tau when rejected
+        # would never happen here — interior accept dominates.
+        assert result_no_prior.detected_tau["outdoor_delta"] == diag_no.tau
+        assert result_with_prior.detected_tau["outdoor_delta"] == diag_with.tau
+
+    def test_outdoor_delta_rail_does_not_update_detected_tau(self):
+        """A2 anti-thrashing: a rail (boundary_hit) τ for outdoor_delta
+        does NOT appear in detected_tau, so the pi_controller's
+        smoothed-prior path never absorbs rail values.
+        """
+        import random
+        rng = random.Random(7)
+        dt = 900.0
+        n_obs = 250
+
+        # Synthesize a signal where OD's true τ exceeds the 11h ceiling
+        # → boundary_hit.  Diurnal raw OD, very-long lag in the response.
+        raw_od = [
+            5.0 * math.sin(2 * math.pi * i / 96) + rng.gauss(0, 0.1)
+            for i in range(n_obs)
+        ]
+        tau_far = 30 * 3600.0  # 30h, well past 11h ceiling
+        lagged = [raw_od[0]]
+        for i in range(1, n_obs):
+            alpha = 1 - math.exp(-dt / tau_far)
+            lagged.append(alpha * raw_od[i] + (1 - alpha) * lagged[-1])
+
+        obs = []
+        for i in range(n_obs):
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=22.0 - 0.4 * lagged[i] + rng.gauss(0, 0.03),
+                current_c=22.0, desired_c=22.0,
+                outdoor_temp_c=22.0 + raw_od[i], room_rate=0.005,
+                raw_readings={}, clamped=False,
+            ))
+
+        result = weighted_least_squares(
+            obs, n_features=4,
+            feature_order=["intercept", "outdoor_delta", "sin_hour", "cos_hour"],
+            model_inputs=[],
+        )
+        assert result is not None
+        diag = result.detected_tau_diagnostics["outdoor_delta"]
+        # Diagnostic captures the rail behavior...
+        if diag.accepted and diag.boundary_hit:
+            # ...but detected_tau MUST NOT carry the rail value.
+            assert "outdoor_delta" not in result.detected_tau, (
+                f"Boundary-hit outdoor_delta τ={diag.tau:.0f}s leaked into "
+                f"detected_tau; the smoothed prior would absorb the rail."
+            )
+
     def test_detect_lag_false_skips_outdoor_delta(self):
         """detect_lag=False skips outdoor_delta τ search (same as model_inputs)."""
         import random
