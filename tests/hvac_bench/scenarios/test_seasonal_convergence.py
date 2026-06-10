@@ -172,7 +172,15 @@ def _make_synth_config(season_name: str, n_days: int = 90) -> FullStackConfig:
     weather as a controllable parameter; for verdict-producing tests, use
     :func:`_make_real_config` (the default :func:`_make_config`).
     """
-    season = SEASONS[season_name]
+    # Resolve season name: variants like ``spring_plus_60`` are keyed in
+    # ``_SEASON_WINDOWS`` but their underlying season (``spring``) is the
+    # SEASONS key for solar/temp profile lookup.  Without this, synth
+    # variants (test_buffer_variants_synth) fall through to KeyError on
+    # the new ``spring_plus_60`` window.
+    if season_name in _SEASON_WINDOWS:
+        season = SEASONS[_SEASON_WINDOWS[season_name].season]
+    else:
+        season = SEASONS[season_name]
     profile = PROFILES_2R2C["living_room"]
     tick_min = TICK_MINUTES_DEFAULT
     n_ticks = int(n_days * 24 * 60 / tick_min)

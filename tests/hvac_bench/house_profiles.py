@@ -108,14 +108,44 @@ class HouseProfile2R2C:
     description: str = ""
     hp_capacity: CapacityProfile | None = None
     solar_wall_fraction: float = 0.7
+    tau_oe: float | None = None
+    """Wall-to-outdoor coupling time constant (minutes).
+
+    When set, the wall node also loses heat to outdoor directly:
+        dT_w/dt = (T_a - T_w)/τ_m + (T_out - T_w)/τ_oe + Q_solar_wall
+
+    Pre-existing bench behavior (asymmetric, T_out → air only) is
+    preserved when ``tau_oe is None`` — no wall-outdoor coupling, wall
+    sees outdoor only via the air-feedback term.
+
+    Physical motivation: real residential walls lose heat to outdoor
+    directly (R_oe ~ insulation R-value).  Without τ_oe, T_out and any
+    wall-mediated input (e.g. solar via ``solar_wall_fraction=0.7``)
+    enter the wall node through the SAME (T_a − T_w)/τ_couple feedback
+    term, which makes them structurally collinear in identification
+    regressions — an artifact of the asymmetric model, not a property
+    of real buildings.
+
+    Typical residential values: 5-40h (300-2400 min).  Bacher & Madsen
+    2011 identified τ_envelope-ambient ≈ 19h (1158 min) for DTU
+    FlexHouse.  Default heuristic: τ_oe ≈ 10·τ_env (wall→outdoor
+    pathway substantially slower than air→outdoor direct path).
+    """
 
     @property
     def true_seed(self) -> float:
-        """Physical FF seed from 2R2C steady-state: 1 / (hp_gain × τ_env).
+        """Physical FF seed from 2R2C steady-state.
 
-        At steady state (dT_wall/dt=0 → T_wall=T_air=desired):
-          sp = desired + (desired - outdoor) / (hp_gain × τ_env)
-        So FF offset = seed × (desired - outdoor) where seed = 1/(hp_gain × τ_env).
+        Without τ_oe: 1 / (hp_gain × τ_env) (existing derivation).
+
+        With τ_oe: wall steady state gives T_w = (T_a/τ_m + T_out/τ_oe) /
+        (1/τ_m + 1/τ_oe), but at full thermal equilibrium T_a = T_w (no
+        wall-air gradient drives net heat flow), which only holds when
+        τ_oe → ∞ OR T_a == T_out.  Approximate FF seed when τ_oe is set:
+        effective τ_env shortens by 1/τ_oe term (wall pulls T_a toward
+        T_out faster).  Use the existing 1/(g·τ_env) for backward
+        compatibility; the small correction is absorbed by the seed
+        delta in batch_learning.
         """
         return 1.0 / (self.hp_gain * self.tau_env)
 
@@ -201,42 +231,47 @@ PROFILES_1R1C = {
 PROFILES = {
     "studio_apartment": HouseProfile2R2C(
         name="Studio Apartment",
-        tau_env=25,
+        tau_env=80,        # lit-physics: 60m³ zone, 0.5 ACH + windows → UA_oa ~15 W/K
         tau_couple=20,
         mass_ratio=3,
-        hp_gain=0.08,
+        hp_gain=0.22,      # lit-physics: AOU9 ~2.6 kW on small zone, properly sized
+        tau_oe=211,        # lit-physics: R-10 walls × C_wall (mass_ratio=3)
         description="Small volume, fast air response, high solar exposure",
     ),
     "drafty_bungalow": HouseProfile2R2C(
         name="Drafty Bungalow",
-        tau_env=50,
+        tau_env=55,        # lit-physics: 150m³ 1.0 ACH heavy infiltration
         tau_couple=40,
         mass_ratio=5,
-        hp_gain=0.06,
+        hp_gain=0.15,      # lit-physics: AOU24 ~7kW on 1-story, somewhat under-sized
+        tau_oe=211,        # lit-physics: R-8 walls × C_wall (mass_ratio=5)
         description="Older construction, poor insulation, single story",
     ),
     "standard_residential": HouseProfile2R2C(
         name="Standard Residential",
-        tau_env=100,
+        tau_env=134,       # lit-physics: 200m³ 0.35 ACH + R-3 windows → UA_oa ~30 W/K
         tau_couple=80,
         mass_ratio=8,
-        hp_gain=0.025,
+        hp_gain=0.17,      # lit-physics: AOU24 7kW properly sized for modern home
+        tau_oe=565,        # lit-physics: R-15 walls × C_wall (mass_ratio=8)
         description="Modern home, decent insulation, HP sized for -5°C design",
     ),
     "well_insulated": HouseProfile2R2C(
         name="Well Insulated",
-        tau_env=250,
+        tau_env=414,       # lit-physics: 200m³ 0.10 ACH + R-7 windows → tight envelope
         tau_couple=150,
         mass_ratio=8,
-        hp_gain=0.010,
+        hp_gain=0.09,      # lit-physics: AOU12 ~3.5kW sized for tight envelope
+        tau_oe=1131,       # lit-physics: R-30 walls × C_wall (mass_ratio=8); ~19h ~ B-M
         description="High-performance envelope, triple glazing, minimal infiltration",
     ),
     "heavy_masonry": HouseProfile2R2C(
         name="Heavy Masonry",
-        tau_env=200,
+        tau_env=149,       # lit-physics: 200m³ 0.30 ACH (masonry tightness varies)
         tau_couple=80,
-        mass_ratio=10,
-        hp_gain=0.012,
+        mass_ratio=10,     # under-states true masonry mass; profile is "light masonry"
+        hp_gain=0.17,      # lit-physics: AOU24 7kW for masonry building
+        tau_oe=707,        # lit-physics: R-15 walls × C_wall (mass_ratio=10)
         description="Brick/concrete construction with high thermal mass",
     ),
 }
@@ -250,10 +285,11 @@ QUICK_PROFILES = {k: PROFILES[k] for k in ["drafty_bungalow", "standard_resident
 PROFILES_2R2C = {
     "living_room": HouseProfile2R2C(
         name="Living Room (calibrated)",
-        tau_env=100,
+        tau_env=48,        # lit-physics: 80m³, 0.5 ACH + 20m² single-pane (windows dominate)
         tau_couple=30,
         mass_ratio=8,
-        hp_gain=0.04,
+        hp_gain=0.44,      # lit-physics: AOU24 7kW on small zone, well-sized
+        tau_oe=282,        # lit-physics: R-10 walls × C_wall (mass_ratio=8)
         description="100yo house, single-pane sunroom exposure, mini-split head. "
                     "Calibrated from 48h production data (Apr 2026). "
                     "mass_ratio reduced from 20→8 per Bacher & Madsen (C_s/C_i ≈ 5-10). "
@@ -261,10 +297,11 @@ PROFILES_2R2C = {
     ),
     "bunkroom": HouseProfile2R2C(
         name="Bunkroom (calibrated)",
-        tau_env=170,
+        tau_env=86,        # lit-physics: 60m³, 0.5 ACH (smaller zone than LR, no big windows)
         tau_couple=20,
         mass_ratio=8,
-        hp_gain=0.025,
+        hp_gain=0.20,      # lit-physics: AOU36 zone share ~2.6 kW
+        tau_oe=282,        # lit-physics: R-10 walls × C_wall (mass_ratio=8)
         description="100yo house, smaller zone, no direct solar. "
                     "Calibrated from 72h production data (Apr 2026). "
                     "mass_ratio reduced from 30→8 per Bacher & Madsen (C_s/C_i ≈ 5-10). "
@@ -300,10 +337,11 @@ PROFILES_2R2C = {
 
 PROFILES_2R2C["studio_apartment_2r2c"] = HouseProfile2R2C(
     name="Studio Apartment (2R2C lit-archetype)",
-    tau_env=15,
+    tau_env=80,        # lit-physics: same as PROFILES["studio_apartment"]
     tau_couple=30,
     mass_ratio=3,
-    hp_gain=0.08,
+    hp_gain=0.22,
+    tau_oe=211,
     description="Parallels PROFILES_1R1C['studio_apartment'] (τ=15, g=0.08). "
                 "τ_env inherits the 1R1C τ. τ_couple at the lower bound of "
                 "Bacher-Madsen 2011 §5 TiTm range (30 min) — thin partition "
@@ -317,10 +355,11 @@ PROFILES_2R2C["studio_apartment_2r2c"] = HouseProfile2R2C(
 
 PROFILES_2R2C["drafty_bungalow_2r2c"] = HouseProfile2R2C(
     name="Drafty Bungalow (2R2C lit-archetype)",
-    tau_env=25,
+    tau_env=55,        # lit-physics: same as PROFILES["drafty_bungalow"]
     tau_couple=40,
     mass_ratio=5,
-    hp_gain=0.12,
+    hp_gain=0.15,
+    tau_oe=211,
     description="Parallels PROFILES_1R1C['drafty_bungalow'] (τ=25, g=0.12). "
                 "τ_env inherits the 1R1C τ. τ_couple=40 within Bacher-Madsen "
                 "2011 §5 TiTm 30–90 min range. mass_ratio=5 at the lower "
@@ -333,10 +372,11 @@ PROFILES_2R2C["drafty_bungalow_2r2c"] = HouseProfile2R2C(
 
 PROFILES_2R2C["standard_residential_2r2c"] = HouseProfile2R2C(
     name="Standard Residential (2R2C lit-archetype)",
-    tau_env=50,
+    tau_env=134,       # lit-physics: same as PROFILES["standard_residential"]
     tau_couple=60,
     mass_ratio=7,
-    hp_gain=0.06,
+    hp_gain=0.17,
+    tau_oe=565,
     description="Parallels PROFILES_1R1C['standard_residential'] (τ=50, "
                 "g=0.06). τ_env inherits the 1R1C τ. τ_couple=60 at the "
                 "centre of Bacher-Madsen 2011 §5 TiTm 30–90 min range, "
@@ -349,10 +389,11 @@ PROFILES_2R2C["standard_residential_2r2c"] = HouseProfile2R2C(
 
 PROFILES_2R2C["well_insulated_2r2c"] = HouseProfile2R2C(
     name="Well Insulated (2R2C lit-archetype)",
-    tau_env=120,
+    tau_env=414,       # lit-physics: same as PROFILES["well_insulated"]
     tau_couple=70,
     mass_ratio=8,
-    hp_gain=0.025,
+    hp_gain=0.09,
+    tau_oe=1131,
     description="Parallels PROFILES_1R1C['well_insulated'] (τ=120, g=0.025). "
                 "τ_env inherits the 1R1C τ; sits in Bacher-Madsen 2011 §5 "
                 "'typical residential 1–3hr' upper-mid. τ_couple=70 within "
@@ -364,10 +405,11 @@ PROFILES_2R2C["well_insulated_2r2c"] = HouseProfile2R2C(
 
 PROFILES_2R2C["heavy_masonry_2r2c"] = HouseProfile2R2C(
     name="Heavy Masonry (2R2C lit-archetype)",
-    tau_env=150,
+    tau_env=149,       # lit-physics: same as PROFILES["heavy_masonry"]
     tau_couple=90,
     mass_ratio=10,
-    hp_gain=0.02,
+    hp_gain=0.17,
+    tau_oe=707,
     description="Parallels PROFILES_1R1C['heavy_masonry'] (τ=150, g=0.02). "
                 "τ_env inherits the 1R1C τ; near the upper end of Bacher-"
                 "Madsen 2011 §5 'typical residential 1–3hr'. τ_couple=90 "
@@ -394,10 +436,11 @@ QUICK_PROFILES_2R2C = {
 # opt-in — existing tests using the non-capacity profiles are unchanged.
 PROFILES_2R2C["living_room_capacity"] = HouseProfile2R2C(
     name="Living Room (calibrated, capacity curve)",
-    tau_env=100,
+    tau_env=48,        # lit-physics: matches living_room
     tau_couple=30,
     mass_ratio=8,
-    hp_gain=0.04,
+    hp_gain=0.44,
+    tau_oe=282,
     description="living_room with STANDARD_HP_CAPACITY for cold-snap realism. "
                 "Use when the test cares about HP saturation/Tobit-style "
                 "censoring, not coefficient convergence under fixed gain.",
@@ -406,10 +449,11 @@ PROFILES_2R2C["living_room_capacity"] = HouseProfile2R2C(
 
 PROFILES_2R2C["bunkroom_capacity"] = HouseProfile2R2C(
     name="Bunkroom (calibrated, capacity curve)",
-    tau_env=170,
+    tau_env=86,        # lit-physics: matches bunkroom
     tau_couple=20,
     mass_ratio=8,
-    hp_gain=0.025,
+    hp_gain=0.20,
+    tau_oe=282,
     description="bunkroom with STANDARD_HP_CAPACITY for cold-snap realism. "
                 "Already 'modestly undersized' at -15°C per calibration; "
                 "with capacity curve, deep cold makes HP effectively zero.",
@@ -421,10 +465,11 @@ PROFILES_2R2C["bunkroom_capacity"] = HouseProfile2R2C(
 # of the cliff-at-design behavior of STANDARD_HP_CAPACITY.
 PROFILES_2R2C["living_room_fujitsu"] = HouseProfile2R2C(
     name="Living Room (calibrated, AOU24RLXFWH capacity)",
-    tau_env=100,
+    tau_env=48,        # lit-physics: matches living_room
     tau_couple=30,
     mass_ratio=8,
-    hp_gain=0.04,
+    hp_gain=0.44,
+    tau_oe=282,
     description="living_room with FUJITSU_HYPERHEAT_CAPACITY = AOU24RLXFWH "
                 "single-zone outdoor (the LR deployed unit per user_profile.md). "
                 "Linear capacity from 1.00 at +8.3°C rated to 0.54 at -26°C "
@@ -435,10 +480,11 @@ PROFILES_2R2C["living_room_fujitsu"] = HouseProfile2R2C(
 
 PROFILES_2R2C["bunkroom_fujitsu"] = HouseProfile2R2C(
     name="Bunkroom (calibrated, AOU36RLXFZH multi-split capacity)",
-    tau_env=170,
+    tau_env=86,        # lit-physics: matches bunkroom
     tau_couple=20,
     mass_ratio=8,
-    hp_gain=0.025,
+    hp_gain=0.20,
+    tau_oe=282,
     description="bunkroom with FUJITSU_AOU36RLXFZH_CAPACITY = AOU36RLXFZH "
                 "4-zone-capable multi-split (the DR/BR/NU deployed unit per "
                 "user_profile.md). Wide flat top down to ~+5°F then cliff "
@@ -461,10 +507,11 @@ PROFILES_2R2C["bunkroom_fujitsu"] = HouseProfile2R2C(
 # saturates in deep cold snaps).
 PROFILES_2R2C["standard_residential_fujitsu"] = HouseProfile2R2C(
     name="Standard Residential with AOU24RLXFWH capacity",
-    tau_env=100,         # inherit from PROFILES["standard_residential"]
+    tau_env=134,         # lit-physics: matches standard_residential
     tau_couple=80,       # inherit
     mass_ratio=8,        # inherit
-    hp_gain=0.04,        # properly-sized Fujitsu hyper-heat for this envelope (g·τ=4)
+    hp_gain=0.17,        # lit-physics: AOU24 properly sized for modern envelope
+    tau_oe=565,
     description="Standard Residential envelope (τ_env=100/τ_couple=80/"
                 "mr=8 — same as PROFILES['standard_residential']) paired "
                 "with AOU24RLXFWH cold-climate hyper-heat capacity. "
@@ -489,10 +536,11 @@ PROFILES_2R2C["standard_residential_fujitsu"] = HouseProfile2R2C(
 # at 22°C comfort target.
 PROFILES_2R2C["lit_typical_fujitsu"] = HouseProfile2R2C(
     name="Lit-typical (Bacher-Madsen) residential with Fujitsu hyper-heat",
-    tau_env=50,
+    tau_env=80,          # lit-physics: leakier than standard_residential, less than drafty
     tau_couple=60,
     mass_ratio=7,
-    hp_gain=0.10,        # AOU36-class, properly sized for leaky envelope (g·τ=5)
+    hp_gain=0.20,        # AOU36-class on leakier envelope (lit-physics)
+    tau_oe=350,
     description="Bacher-Madsen 2011 §5 lit-typical centres: τ_env=50 "
                 "(typical residential, leakier than the modern "
                 "standard_residential 100), τ_couple=60 (B-M TiTm 30–90 "

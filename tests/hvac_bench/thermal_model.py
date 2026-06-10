@@ -398,6 +398,15 @@ class ThermalModel2R2C:
         tau_env = p.tau_env
         tau_c = p.tau_couple
         tau_m = p.tau_wall  # tau_couple * mass_ratio
+        # Wall→outdoor coupling (T_out → T_w direct path).  When None,
+        # the wall has no direct outdoor coupling — only the air-feedback
+        # term — preserving the legacy asymmetric bench behavior.  When
+        # set, gives the wall a separate path to outdoor (R_oe), which
+        # breaks the structural collinearity between T_out's wall-mediated
+        # response and solar's wall-fraction response.  See HouseProfile2R2C
+        # docstring for the physical motivation.
+        tau_oe = p.tau_oe
+        inv_tau_oe = (1.0 / tau_oe) if tau_oe and tau_oe > 0 else 0.0
         g = p.hp_gain
         if p.hp_capacity is not None:
             g *= p.hp_capacity.factor(self.outdoor_temp, mode)
@@ -454,13 +463,15 @@ class ThermalModel2R2C:
         #
         # State: x = [T_a, T_w, Q_hp]
         #
-        # A = | -(1/τ_env + 1/τ_c)   1/τ_c        1            |
-        #     | 1/τ_m               -1/τ_m        0            |
-        #     | 0                    0           -1/τ_hp       |
+        # A = | -(1/τ_env + 1/τ_c)   1/τ_c              1            |
+        #     | 1/τ_m               -(1/τ_m + 1/τ_oe)   0            |
+        #     | 0                    0                 -1/τ_hp       |
         #
         # b = | T_out/τ_env + q_solar_air + q_stove + q_extra + q_air_extra |
-        #     | (q_solar_wall + q_wall_extra) / mass_ratio                  |
+        #     | T_out/τ_oe + (q_solar_wall + q_wall_extra) / mass_ratio     |
         #     | g·(sp − T_a_zoh) / τ_hp  [active] OR 0 [inactive]           |
+        #
+        # τ_oe contributions vanish when ``tau_oe is None`` (inv_tau_oe=0).
 
         if self.tau_hp_minutes > 0:
             import numpy as np
@@ -475,14 +486,15 @@ class ThermalModel2R2C:
             inv_tau_hp = 1.0 / self.tau_hp_minutes
 
             A3 = np.array([
-                [-(inv_tau_env + inv_tau_c),  inv_tau_c,    1.0           ],
-                [ inv_tau_m,                 -inv_tau_m,    0.0           ],
-                [ 0.0,                        0.0,         -inv_tau_hp    ],
+                [-(inv_tau_env + inv_tau_c),  inv_tau_c,             1.0           ],
+                [ inv_tau_m,                 -(inv_tau_m + inv_tau_oe), 0.0         ],
+                [ 0.0,                        0.0,                  -inv_tau_hp    ],
             ], dtype=float)
 
             b1_3 = (self.outdoor_temp * inv_tau_env
                     + q_solar_air + q_stove + q_extra + q_air_extra)
-            b2_3 = (q_solar_wall + q_wall_extra) / p.mass_ratio
+            b2_3 = (self.outdoor_temp * inv_tau_oe
+                    + (q_solar_wall + q_wall_extra) / p.mass_ratio)
             if hp_active:
                 b3 = g * (self._effective_setpoint - self.room_temp) * inv_tau_hp
             else:
@@ -518,11 +530,15 @@ class ThermalModel2R2C:
         # System matrix A and forcing vector b:
         #   d/dt [T_a, T_w]^T = A * [T_a, T_w]^T + b
         #
-        # A = [[-1/τ_env - g_eff - 1/τ_c,   1/τ_c ],
-        #      [ 1/τ_m,                    -1/τ_m  ]]
+        # A = [[-1/τ_env - g_eff - 1/τ_c,   1/τ_c                  ],
+        #      [ 1/τ_m,                    -1/τ_m - 1/τ_oe          ]]
         #
         # b = [T_out/τ_env + g_eff*sp + q_solar_air + q_stove + q_extra,
-        #      q_solar_wall / mass_ratio]
+        #      T_out/τ_oe + q_solar_wall/mass_ratio]
+        #
+        # τ_oe contributions vanish when ``tau_oe is None`` (inv_tau_oe=0),
+        # preserving the original asymmetric bench dynamics.  See profile
+        # docstring + thermal_model module docstring for motivation.
         a11 = -(1.0 / tau_env_eff + g_eff + 1.0 / tau_c)
         b1 = (self.outdoor_temp / tau_env_eff
               + g_eff * self._effective_setpoint
@@ -530,10 +546,16 @@ class ThermalModel2R2C:
 
         a12 = 1.0 / tau_c
         a21 = 1.0 / tau_m
-        a22 = -1.0 / tau_m
+        a22 = -(1.0 / tau_m + inv_tau_oe)
 
         # Wall-node forcing normalized by wall capacitance ratio.
-        b2 = (q_solar_wall + q_wall_extra) / p.mass_ratio
+        # The T_out/τ_oe term is NOT divided by mass_ratio: τ_oe is already
+        # the wall-side time constant (C_w · R_oe), so (T_out − T_w)/τ_oe
+        # gives K/min directly in wall units.  Contrast with q_solar_wall
+        # which is in air-equivalent K/min and divided by mass_ratio to
+        # convert to wall units.
+        b2 = (self.outdoor_temp * inv_tau_oe
+              + (q_solar_wall + q_wall_extra) / p.mass_ratio)
 
         # Equilibrium: T_eq = -A^{-1} * b
         det_A = a11 * a22 - a12 * a21
