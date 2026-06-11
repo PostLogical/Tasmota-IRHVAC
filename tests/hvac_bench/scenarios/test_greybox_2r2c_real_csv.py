@@ -467,15 +467,19 @@ class TestGreybox2R2CRealCSV:
 # the gap.
 
 
-# Truth values derived from PROFILES["standard_residential"]:
-#   tau_env=100, tau_couple=80, mass_ratio=8, hp_gain=0.025
-_LIT_TRUE_UA_C = 1.0 / 100.0      # = 0.01 min⁻¹
-_LIT_TRUE_K_C = 0.025              # min⁻¹
-_LIT_TRUE_K_W = 1.0 / 80.0         # = 0.0125 min⁻¹
-_LIT_TRUE_MASS_RATIO = 8.0
-_LIT_TRUE_FF_COEF = -2.0           # asserted; α_total = 2.0 × 0.025 = 0.05
+# Truth values derived from PROFILES["standard_residential"] — must track
+# the profile values in tests/hvac_bench/house_profiles.py.  See
+# project_bench_profile_methodology.md for the derivation methodology.
+#
+# v3 (2026-06-10): tau_env=60, tau_couple=75, mass_ratio=5, hp_gain=0.10,
+# tau_oe=1500.  g·τ_env=6.0 → β_outdoor truth = -0.167 (identifiable).
+_LIT_TRUE_UA_C = 1.0 / 60.0        # ≈ 0.01667 min⁻¹
+_LIT_TRUE_K_C = 0.10               # min⁻¹
+_LIT_TRUE_K_W = 1.0 / 75.0         # ≈ 0.01333 min⁻¹
+_LIT_TRUE_MASS_RATIO = 5.0
+_LIT_TRUE_FF_COEF = -2.0           # asserted; α_total = |β_solar| × k_c
 _LIT_TRUE_ALPHA_TOTAL = abs(_LIT_TRUE_FF_COEF) * _LIT_TRUE_K_C
-_LIT_TRUE_BETA_OUTDOOR = -_LIT_TRUE_UA_C / _LIT_TRUE_K_C   # = -0.4
+_LIT_TRUE_BETA_OUTDOOR = -_LIT_TRUE_UA_C / _LIT_TRUE_K_C   # ≈ -0.167
 _LIT_TRUE_BETA_SOLAR = _LIT_TRUE_FF_COEF                     # = -2.0
 
 
