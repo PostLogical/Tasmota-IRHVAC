@@ -391,8 +391,29 @@ class TestCrossModelAgreement:
     """1R1C and 2R2C should agree on steady-state."""
 
     def test_steady_state_agreement(self, bench_metrics, num_regression):
-        """Both models should converge to same equilibrium."""
-        profile = PROFILES_2R2C["living_room"]
+        """1R1C ≡ 2R2C-with-τ_oe=None at steady state.
+
+        With τ_oe=None, the 2R2C's wall has no direct outdoor path;
+        at steady state T_w = T_a and the wall coupling term nets to
+        zero, so 2R2C reduces structurally to 1R1C.  Both models must
+        converge to the same air-node equilibrium.
+
+        (With τ_oe set — bench-fix-v3 default — the wall has an
+        independent outdoor path that breaks this reduction; the test
+        constructs a τ_oe=None profile so the models compare apples
+        to apples.)
+        """
+        # Construct a τ_oe=None variant of living_room so the models
+        # have identical physics at the air node.
+        base = PROFILES_2R2C["living_room"]
+        from tests.hvac_bench.house_profiles import HouseProfile2R2C
+        profile = HouseProfile2R2C(
+            name=base.name + " (tau_oe=None for cross-model test)",
+            tau_env=base.tau_env, tau_couple=base.tau_couple,
+            mass_ratio=base.mass_ratio, hp_gain=base.hp_gain,
+            tau_oe=None,
+            description="τ_oe=None variant for 1R1C ≡ 2R2C cross-model test.",
+        )
         T_out = 5.0
         sp = 22.0
 
@@ -737,29 +758,43 @@ class TestQhpDynamics:
         assert m._q_hp == 0.0, f"Q_hp should snap to 0 when HP off, got {m._q_hp}"
 
     def test_long_dt_relative_to_tau_hp_approximates_static_gain(self):
-        """When dt >> τ_hp (many lag time constants pass per step), Q_hp_avg
-        approaches the steady-state target. The lagged model should converge
-        to the same equilibrium as the instant-gain model.
+        """When τ_env >> dt >> τ_hp, the lagged model approximates instant gain.
 
-        Different transient behavior, same steady-state — a sanity check
-        that the lag model isn't introducing a steady-state bias."""
-        base = PROFILES_2R2C["lit_typical_fujitsu"]
+        The lag model's Q_hp state evolves on τ_hp; the air node evolves
+        on τ_env.  The "dt >> τ_hp" approximation only holds when
+        ``dt`` is ALSO short relative to ``τ_env`` — otherwise the
+        room responds significantly within a single step and the
+        bang-bang ``hp_active`` gate creates a discrete-time limit
+        cycle (T_a alternates above/below sp each step, never settling).
+        That limit cycle is a discrete-control artifact, not a model
+        bug; production runs at ~60s cadence where this regime is
+        easy to satisfy.
+
+        Test profile chosen explicitly so τ_env >> dt >> τ_hp:
+        τ_env = 500 min (well-insulated extreme), dt = 30 min,
+        τ_hp = 3 min.  Then dt/τ_env = 0.06 (slow room response per
+        step → no limit cycle) and dt/τ_hp = 10 (Q_hp fully settles).
+        """
+        from tests.hvac_bench.house_profiles import HouseProfile2R2C
+        profile = HouseProfile2R2C(
+            name="Q_hp lag SS test (τ_env >> dt >> τ_hp)",
+            tau_env=500, tau_couple=300, mass_ratio=5,
+            hp_gain=0.02, tau_oe=None,
+            description="Inline profile for the Q_hp lag SS-agreement test.",
+        )
         m_instant = ThermalModel2R2C(
-            profile=base, initial_temp=18.0, outdoor_temp=-5.0,
+            profile=profile, initial_temp=18.0, outdoor_temp=-5.0,
             sensor_noise_sigma=0.0, tau_hp_minutes=0.0,
         )
         m_lagged = ThermalModel2R2C(
-            profile=base, initial_temp=18.0, outdoor_temp=-5.0,
+            profile=profile, initial_temp=18.0, outdoor_temp=-5.0,
             sensor_noise_sigma=0.0, tau_hp_minutes=3.0,
         )
-        # 30-min dt is 10x τ_hp — Q_hp_avg ≈ target after the first few ticks.
-        # Run long enough for both to reach steady state.
         for tick in range(2000):
             m_instant.step(hp_setpoint=22.0, dt_minutes=30.0, mode="heat", tick=tick)
             m_lagged.step(hp_setpoint=22.0, dt_minutes=30.0, mode="heat", tick=tick)
-        # Steady-state temps should agree within sensor-noise floor (~0.05°C).
         assert abs(m_instant.room_temp - m_lagged.room_temp) < SS_TOL, (
-            f"Same steady-state expected at dt >> τ_hp: "
+            f"Same steady-state expected at τ_env >> dt >> τ_hp: "
             f"instant={m_instant.room_temp:.4f} lagged={m_lagged.room_temp:.4f}"
         )
 
