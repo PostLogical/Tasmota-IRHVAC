@@ -335,23 +335,45 @@ QUICK_PROFILES = {k: PROFILES[k] for k in ["drafty_bungalow", "standard_resident
 PROFILES_2R2C = {
     "living_room": HouseProfile2R2C(
         name="Living Room (small leaky sunroom archetype)",
-        # 80m³, 1.0 ACH (drafty 100yo single-pane sunroom) + 12m² R-2
-        # windows + ~8 W/K misc → UA_oa_air ≈ 69 W/K, τ_env = 96.5kJ/K/69 = 23 min
-        tau_env=23,
-        # B-M TiTm middle; τ_couple × mass_ratio = 150 ≈ Vallianos τ_m P10
+        # Effective heated zone = LR (30×12×7.5ft = 76m³) + hallway
+        # (~10m³, open doorways including stairwell to upstairs) +
+        # half-coupled sunroom (~17m³ via half-open french doors), so
+        # V_eff ≈ 100-150 m³, C_air ≈ 181 kJ/K.
+        # Outdoor UA components (real measurements):
+        #   LR: 4 × 90s double-hung windows ≈ 12m² R-3 (~22.6 W/K)
+        #       + retrofit-or-not walls (~14 W/K)
+        #       + 0.4 ACH infiltration (~10 W/K)
+        #     → LR direct: ~47 W/K
+        #   Sunroom (PRE-2026-summer replacement): 30ft × 5ft windows =
+        #     14m² single-pane R-1 = 78 W/K, half-coupled via doors → +39 W/K
+        #   Upstairs stack leak via hallway: rough estimate
+        # Total UA_eff ≈ 86 W/K → τ_env = 181000/86 = 35 min ≈ 33.
+        # NOTE: when the sunroom + DR single-pane windows are replaced
+        # this summer, sunroom UA drops to ~26 W/K and τ_env increases
+        # to ~50 min.  Profile will need re-derivation post-replacement.
+        tau_env=33,
+        # B-M TiTm middle; τ_couple × mass_ratio = 200 ≈ Vallianos τ_m P10-P15
         tau_couple=50,
-        # mass_ratio 3 = Vallianos P10 (100yo timber + plaster, no masonry)
-        mass_ratio=3,
-        # AOU24 7kW oversized for 80m³: max dT/dt=4.4 K/min; wide prop
-        # band 22°C (real operation rarely saturates on small oversized
-        # HP) → hp_gain = 0.20.  g·τ_env = 4.6 ✓ in [4, 10] band.
-        hp_gain=0.20,
-        # Vallianos τ_e P5 region (small old leaky house, fastest 5%)
-        tau_oe=700,
-        description="100yo house, single-pane sunroom exposure, mini-split head. "
-                    "v3: lit-physics derivation replaces 48h-of-suspect-data "
-                    "calibration (feedback_living_room_calibration_suspect.md). "
-                    "Vallianos P5-P10 envelope, g·τ_env=4.6 → β_od ≈ -0.22.",
+        # mass_ratio 4 — combined zone (LR+hallway+half-sunroom) has more
+        # interior thermal mass than LR alone would.
+        mass_ratio=4,
+        # AOU24 7kW on V_eff ≈ 150 m³ effective heated zone:
+        # max dT/dt = 7000/181kJ = 1.93 K/min; wide prop band 13°C
+        # → hp_gain = 0.15.  g·τ_env = 5.0 ✓ in [4, 10] band.
+        # At sp=22, T_out=0: T_a_ss ≈ 18°C (4°C below setpoint —
+        # realistic for leaky sunroom at mild winter; deep cold defeats
+        # the HP, which matches user's real-house experience).
+        hp_gain=0.15,
+        # Vallianos τ_e P5 region (small old leaky envelope)
+        tau_oe=800,
+        description="100yo house with 90s LR windows + old single-pane "
+                    "sunroom (replacement this summer).  V_eff ≈ 150m³ "
+                    "(LR + hallway + half-coupled sunroom via half-open "
+                    "french doors).  v3-refined: lit-physics + user-"
+                    "provided real measurements; replaces 48h-of-suspect-"
+                    "data calibration (feedback_living_room_calibration_"
+                    "suspect.md).  g·τ_env=5.0 → β_od ≈ -0.20.  Post-"
+                    "summer window replacement will need re-derivation.",
     ),
     "bunkroom": HouseProfile2R2C(
         name="Bunkroom (small interior room archetype)",
