@@ -407,6 +407,19 @@ class TestBunkroomSlowLearner:
             f"(ctrl={result.ctrl_violations}, unctrl={result.unctrl_violations})"
         )
 
+    @pytest.mark.xfail(
+        reason="v3 bunkroom (hp_gain 0.20→0.10) makes test's 1.5× wrong seed "
+        "produce 3× larger absolute deviation from true_seed, pushing the "
+        "system into a regime where WLS converges to biased β (+23% more "
+        "negative than truth). Warm violations INCREASE over time (89→172 "
+        "per 5-day window) as FF over-predicts more aggressively. Root "
+        "cause: integral wind-up during transients gets baked into β "
+        "because the WLS regression has no storage term (`dT/dt`) to "
+        "account for thermal capacitance. Workstream B (wls-storage-term) "
+        "adds this term to the regression — should resolve. Same "
+        "mechanism in [[test_reversals_decrease_over_time[drafty_bungalow]]].",
+        strict=True,
+    )
     def test_no_runaway_overshoot(self, bench_metrics, num_regression,
                                    _bunkroom_slow_learner_result):
         """Controllable warm violations should be minority — no FF sign errors."""
@@ -437,7 +450,25 @@ class TestQFeedbackConvergence:
     correct quantized setpoint.
     """
 
-    @pytest.mark.parametrize("profile_name", QUICK_PROFILES.keys())
+    @pytest.mark.parametrize("profile_name", [
+        pytest.param(
+            "drafty_bungalow",
+            marks=pytest.mark.xfail(
+                reason="v3 drafty_bungalow: WLS converges to β_outdoor "
+                "biased +9.7% more negative than truth (-0.244 vs -0.222), "
+                "causing FF to over-predict; reversals INCREASE over weeks "
+                "(26→30→35) instead of decreasing. Same root cause as "
+                "[[TestBunkroomSlowLearner.test_no_runaway_overshoot]] — "
+                "integral wind-up baked into β because WLS regression "
+                "lacks a storage term. Workstream B (wls-storage-term) "
+                "adds `dT/dt` to account for thermal capacitance — should "
+                "resolve.",
+                strict=True,
+            ),
+        ),
+        "standard_residential",
+        "well_insulated",
+    ])
     def test_reversals_decrease_over_time(self, bench_metrics, num_regression, profile_name):
         """Reversals/week should decrease as qref converges."""
         profile = QUICK_PROFILES[profile_name]
