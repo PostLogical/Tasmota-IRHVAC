@@ -617,6 +617,17 @@ _TAU_BOUNDARY_FRACTION = 0.05
 # spacing (~15 min) are indistinguishable from noise — snap to 0.
 _TAU_MIN_MEANINGFUL = 600.0  # 10 minutes
 
+# Workstream B3: cadence-derived EMA τ for room_rate (dT/dt) noise reduction.
+# Differentiation (T1-T0)/dt amplifies sensor noise; a light EMA on the
+# differentiated signal recovers SNR without smearing thermal events. NOT
+# plant-dynamics lag — the room is already the integrator, lag from physics
+# lives upstream. τ = 2× typical production tick cadence (~3 min) → 360s
+# (6 min): long enough to attenuate one-sample noise spikes, short enough
+# not to smear 20-min thermal events. Hard-coded for now; deployment-cadence
+# scaling deferred. NOT auto-τ via BIC sweep — BIC on a derivative of an
+# integrator is ill-posed (degenerate transfer-function search).
+_DTDT_FILTER_TAU_S = 360.0
+
 # Cold-start τ for outdoor_delta when no prior smoothed estimate exists
 # and the BIC sweep on this batch did not produce an interior accept
 # (boundary_hit or bic_failed).  4h is central in the 2R2C fast-mode
@@ -2556,9 +2567,20 @@ def weighted_least_squares(
     # admission filter at line 2524 must be relaxed (B5) for this to identify.
     _include_room_rate = bool(feature_order) and "room_rate" in feature_order
     if _include_room_rate:
+        # B3-batch: retrospective EMA on the differentiated room_rate signal
+        # (cadence-derived τ for noise reduction; see _DTDT_FILTER_TAU_S).
+        # Mirrors what the online path does inside build_feature_vector so
+        # batch and online see consistent room_rate values.
+        rr_raw = [o.room_rate for o in base_eligible]
+        rr_wt = [o.wall_time for o in base_eligible]
+        rr_filtered = _apply_ema_to_values(rr_raw, rr_wt, _DTDT_FILTER_TAU_S)
         X_base = [
-            [1.0, o.outdoor_temp_c - o.regressor_reference, o.room_rate]  # type: ignore[operator]
-            for o in base_eligible
+            [
+                1.0,
+                o.outdoor_temp_c - o.regressor_reference,  # type: ignore[operator]
+                rr_filtered[k] if rr_filtered[k] is not None else o.room_rate,
+            ]
+            for k, o in enumerate(base_eligible)
         ]
         n_base = 3
         col_scales_base = [1.0, 1.0, 1.0]
