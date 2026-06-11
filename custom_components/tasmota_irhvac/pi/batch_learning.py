@@ -2202,9 +2202,12 @@ def _solve_joint(
 
     n_joint = ctx.n_base + n_active + n_tod
 
-    # Column normalization
+    # Column normalization. Copy base scales (intercept + outdoor_delta +
+    # optional room_rate at index 2), then compute scales for the appended
+    # model_input and TOD columns.
     col_scales = [1.0] * n_joint
-    col_scales[1] = ctx.col_scales_base[1]
+    for i in range(ctx.n_base):
+        col_scales[i] = ctx.col_scales_base[i]
     for jj in range(ctx.n_base, n_joint):
         col = joint_cols[jj]
         mean_j = sum(col) / m_complete
@@ -2249,10 +2252,10 @@ def _solve_joint(
     # Denormalize into full-size beta vector.
     # Sin/cos nuisance coefficients are estimated but discarded.
     beta = [0.0] * ctx.n
-    beta[0] = beta_norm[0] / col_scales[0]
-    beta[1] = beta_norm[1] / col_scales[1]
+    for i in range(ctx.n_base):
+        beta[i] = beta_norm[i] / col_scales[i]
     for jj, fi in enumerate(ctx.active_input_indices):
-        beta[fi + 2] = beta_norm[ctx.n_base + jj] / col_scales[ctx.n_base + jj]
+        beta[fi + ctx.n_base] = beta_norm[ctx.n_base + jj] / col_scales[ctx.n_base + jj]
 
     # Standard errors: classical (X'WX)⁻¹·σ² baseline + Newey-West HAC
     # sandwich (uses Bartlett-weighted residual ACF; cadence-invariant via
@@ -2311,7 +2314,7 @@ def _solve_joint(
             std_err[i] = hac_norm[i] / col_scales[i] if col_scales[i] > 0 else 0.0
         for jj, fi in enumerate(ctx.active_input_indices):
             idx_in = ctx.n_base + jj
-            std_err[fi + 2] = (
+            std_err[fi + ctx.n_base] = (
                 hac_norm[idx_in] / col_scales[idx_in] if col_scales[idx_in] > 0 else 0.0
             )
 
@@ -2335,8 +2338,8 @@ def _solve_fwl(
     confounded features (e.g. solar proxy) without changing n_base.
     """
     beta = [0.0] * ctx.n
-    beta[0] = ctx.beta_base[0]
-    beta[1] = ctx.beta_base[1]
+    for i in range(ctx.n_base):
+        beta[i] = ctx.beta_base[i]
     std_err = [float("inf")] * ctx.n
     held = ctx.held
 
@@ -2365,7 +2368,7 @@ def _solve_fwl(
         _use_tod = var_s >= 0.001 or var_c >= 0.001
 
     for fi in ctx.active_input_indices:
-        coeff_idx = fi + 2
+        coeff_idx = fi + ctx.n_base
         subset_indices = [k for k in range(ctx.m_base) if ctx.input_values_by_obs[k][fi] is not None]
         subset_values: list[float] = [ctx.input_values_by_obs[k][fi] for k in subset_indices]  # type: ignore[misc]  # filtered not-None via subset_indices
         m_sub = len(subset_indices)
@@ -2451,7 +2454,7 @@ def _solve_fwl(
     y_adj = list(ctx.y_base)
     for k in range(ctx.m_base):
         for fi in ctx.active_input_indices:
-            coeff_idx = fi + 2
+            coeff_idx = fi + ctx.n_base
             val = ctx.input_values_by_obs[k][fi]
             if coeff_idx not in held and val is not None:
                 y_adj[k] -= beta[coeff_idx] * val
@@ -2467,9 +2470,9 @@ def _solve_fwl(
     for i in range(ctx.n_base):
         XtWX_adj[i][i] += ctx.ridge
     beta_base_adj = _solve_symmetric(XtWX_adj, XtWy_adj, ctx.n_base)
-    if beta_base_adj is not None:  # pragma: no branch — 2x2 ridge-regularized system is always invertible
-        beta[0] = beta_base_adj[0] / ctx.col_scales_base[0]
-        beta[1] = beta_base_adj[1] / ctx.col_scales_base[1]
+    if beta_base_adj is not None:  # pragma: no branch — ridge-regularized base system is always invertible
+        for i in range(ctx.n_base):
+            beta[i] = beta_base_adj[i] / ctx.col_scales_base[i]
 
     # Base std errors from adjusted system
     cov_diag = _diagonal_of_inverse(XtWX_adj if beta_base_adj else ctx.XtWX_base, ctx.n_base)
@@ -2543,15 +2546,40 @@ def weighted_least_squares(
         assert o.hp_setpoint is not None
         y_base.append(o.hp_setpoint - o.current_c)
     w_base = [1.0 / (1.0 + (o.room_rate / room_rate_threshold) ** 2) for o in base_eligible]
-    X_base: list[list[float]] = [[1.0, o.outdoor_temp_c - o.regressor_reference] for o in base_eligible]  # type: ignore[operator]  # filtered not-None above
+
+    # Workstream B1.5: include room_rate as a state-derived base regressor
+    # when feature_order requests it. Theory: heat-balance ODE rearranged for
+    # our LHS gives  hp_setpoint − T_room = (C/k)·dT/dt + (UA/k)·outdoor_delta
+    # + Σ(Q_i/k). dT/dt sits in the same algebraic position as outdoor_delta —
+    # both state-derived structural features, both belong in the base solve.
+    # Identifiability requires sufficient variation in dT/dt; the equilibrium
+    # admission filter at line 2524 must be relaxed (B5) for this to identify.
+    _include_room_rate = bool(feature_order) and "room_rate" in feature_order
+    if _include_room_rate:
+        X_base = [
+            [1.0, o.outdoor_temp_c - o.regressor_reference, o.room_rate]  # type: ignore[operator]
+            for o in base_eligible
+        ]
+        n_base = 3
+        col_scales_base = [1.0, 1.0, 1.0]
+    else:
+        X_base = [
+            [1.0, o.outdoor_temp_c - o.regressor_reference]  # type: ignore[operator]
+            for o in base_eligible
+        ]
+        n_base = 2
+        col_scales_base = [1.0, 1.0]
 
     # Scale outdoor_delta column
-    n_base = 2
-    col_scales_base = [1.0, 1.0]
     col_od = [X_base[k][1] for k in range(m_base)]
     mean_od = sum(col_od) / m_base
     var_od = sum((c - mean_od) ** 2 for c in col_od) / m_base
     col_scales_base[1] = math.sqrt(var_od) if var_od > 1e-12 else 1.0
+    if _include_room_rate:
+        col_rr = [X_base[k][2] for k in range(m_base)]
+        mean_rr = sum(col_rr) / m_base
+        var_rr = sum((c - mean_rr) ** 2 for c in col_rr) / m_base
+        col_scales_base[2] = math.sqrt(var_rr) if var_rr > 1e-12 else 1.0
 
     ridge = 1e-6
     if _NUMPY_AVAILABLE:
@@ -2804,7 +2832,7 @@ def weighted_least_squares(
 
     feature_obs_counts: dict[int, int] = {}
     for feat_idx in range(len(m_inputs)):
-        feature_obs_counts[feat_idx + 2] = sum(
+        feature_obs_counts[feat_idx + n_base] = sum(
             1 for row in input_values_by_obs if row[feat_idx] is not None
         )
 
@@ -2891,7 +2919,7 @@ def weighted_least_squares(
     _frozen = frozen_features or set()
     active_input_indices: list[int] = []
     for feat_idx, m_input in enumerate(m_inputs):
-        coeff_idx = feat_idx + 2
+        coeff_idx = feat_idx + n_base
         if coeff_idx in _frozen:
             held.add(coeff_idx)
             continue
@@ -2966,8 +2994,8 @@ def weighted_least_squares(
         beta, std_err = _solve_fwl(ctx)
     else:
         beta = [0.0] * n
-        beta[0] = beta_base[0]
-        beta[1] = beta_base[1]
+        for i in range(n_base):
+            beta[i] = beta_base[i]
         std_err = [float("inf")] * n
         cov_diag = _diagonal_of_inverse(XtWX_base, n_base)
         if cov_diag is not None:  # pragma: no branch — XtWX_base ridge-regularized is always invertible
@@ -3089,7 +3117,7 @@ def weighted_least_squares(
                     entity_id = m_input.get("entity_id", "")
                     if entity_id and entity_id in full_obs[k].raw_readings:  # pragma: no branch — short-circuit on empty entity_id / missing reading
                         val = full_obs[k].raw_readings[entity_id]
-                        if abs(val) > 1e-6 and feature_obs_counts.get(feat_idx + 2, 0) < min_feature_representation:
+                        if abs(val) > 1e-6 and feature_obs_counts.get(feat_idx + n_base, 0) < min_feature_representation:
                             has_rare = True
                             break
                 if has_rare:
