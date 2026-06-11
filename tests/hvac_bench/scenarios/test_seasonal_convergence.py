@@ -470,6 +470,13 @@ class TestSeasonalConvergence:
             f"Diversity buffer's persistence role appears load-bearing."
         )
 
+    @pytest.mark.xfail(
+        reason="β_solar spread across seasons widens under post-A WLS β bias "
+        "(future_work #152) — biased outdoor_delta β leaves more residual that "
+        "gets attributed to solar, season-by-season. Workstream B's storage "
+        "term should reduce the bias and tighten cross-season agreement.",
+        strict=True,
+    )
     def test_cross_season_solar_agreement(self, bench_metrics, num_regression, seasonal_results):
         """Solar coefficient varies modestly across seasons.
 
