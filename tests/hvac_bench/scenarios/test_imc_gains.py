@@ -61,16 +61,22 @@ def _make_imc_controller(profile: HouseProfile):
     delay for Smith to compensate).
     """
     seed = profile.true_seed
-    tau = float(profile.tau_minutes)  # 2R2C fast_tau — what step-response τ measures
+    # Production IMC uses τ_slow for Kp scheduling, τ_fast only for Smith predictor
+    # (plant_identifier.py:542: "Kp uses tau_slow (dominant dynamics)"). Inject
+    # tau_couple (air-wall coupling time) into tau_slow_seed — this is the
+    # control-relevant slow-mode timescale and matches the implicit τ of the
+    # pre-2R2C 1R1C profile (well_insulated had τ=120 = tau_couple in v3).
+    # Earlier this slot injected fast_tau (a bug — production formula uses
+    # tau_slow), producing Kp under-tuned for slow-plant dynamics.
+    tau_fast = float(profile.tau_minutes)  # fast_tau ≈ what step-response measures
+    tau_slow = float(profile.tau_couple)   # control-relevant slow-mode timescale
     ctrl = TasmotaPIAdapter({
         "pi_outdoor_seed_heat": seed,
         "pi_outdoor_seed_cool": seed,
-        "pi_tau_estimate": tau,  # >0 enables IMC; numeric value unused since pre44
+        "pi_tau_estimate": tau_slow,  # >0 enables IMC; numeric value unused since pre44
         "pi_response_lag": 15.0,
-        "tau_fast_seed": tau,
-        "tau_slow_seed": tau,  # bench profiles' analytic slow_tau is unrealistic;
-                               # use fast_tau as the IMC formula's τ (matches the
-                               # pre-2R2C test premise: Kp = τ/(λ+L))
+        "tau_fast_seed": tau_fast,
+        "tau_slow_seed": tau_slow,
     })
     ctrl._pi._smith = None  # IMC-only: no Smith for lag-free thermal model
     return ctrl

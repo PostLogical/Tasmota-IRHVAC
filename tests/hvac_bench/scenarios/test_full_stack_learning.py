@@ -354,6 +354,10 @@ class TestBunkroomSlowLearner:
             noise_seed=42,
             pi_overrides={
                 "pi_outdoor_seed_heat": profile.true_seed * 1.5,
+                # Inject profile-correct tau_slow_seed so production IMC
+                # computes Kp from the bench profile's slow-mode timescale
+                # instead of DEFAULT_TAU_SLOW_SEED=60 (see future_work #151).
+                "tau_slow_seed": float(profile.tau_couple),
             },
             relax_kappa_gate=True,
         )

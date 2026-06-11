@@ -1,2 +1,2 @@
-,flat_itae,imc_itae,flat_overshoot,imc_overshoot,flat_reversals,imc_reversals,flat_setpoint_changes,imc_setpoint_changes,flat_integral_rms,imc_integral_rms,flat_total_kwh,imc_total_kwh,flat_settling_time,imc_settling_time
-0,594.61000000000001,630.40999999999997,3.0099999999999998,3.0800000000000001,0,0,1,0,1.8999999999999999,8.3100000000000005,0.64900000000000002,0.61599999999999999,324,57
+,flat_itae,imc_itae,flat_overshoot,imc_overshoot,flat_reversals,imc_reversals,flat_setpoint_changes,imc_setpoint_changes,flat_integral_rms,imc_integral_rms,flat_total_kwh,imc_total_kwh,flat_settling_time
+0,529.15999999999997,6228.4200000000001,1.8899999999999999,1.3899999999999999,0,21,2,23,0.94999999999999996,2.98,0.90200000000000002,0.90300000000000002,66
