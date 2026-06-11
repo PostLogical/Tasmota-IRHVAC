@@ -1265,7 +1265,7 @@ class PIController:
                 and self._inputs.outdoor_temp is not None and desired_c is not None):
             is_heating = e._attr_hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL, None)
             outdoor_delta = self._inputs.outdoor_temp - desired_c
-            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
+            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time(), room_rate=self._room_temp_rate)
             rls = self._rls_heat if is_heating else self._rls_cool
             self._ff_offset = rls.predict(x)
 
@@ -1804,6 +1804,7 @@ class PIController:
                 outdoor_delta = self._inputs.outdoor_temp - desired_c_now
                 bumpless_x = self._inputs.build_feature_vector(
                     outdoor_delta, wall_time=time.time(),
+                    room_rate=self._room_temp_rate,
                 )
                 seeds_now = self._heat_seeds if is_heating else self._cool_seeds
                 seed_offset = sum(s * xi for s, xi in zip(seeds_now, bumpless_x))
@@ -5872,7 +5873,7 @@ class PIController:
         if self._pi_ff_enabled and self._inputs.outdoor_temp is not None:
             outdoor_delta = self._inputs.outdoor_temp - desired_c
             self._read_model_input_values()
-            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
+            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time(), room_rate=self._room_temp_rate)
             rls = self._rls_heat if is_heating else self._rls_cool
             self._ff_offset = rls.predict(x)
         elif not self._pi_ff_enabled:
@@ -6383,7 +6384,7 @@ class PIController:
             outdoor_delta = self._inputs.outdoor_temp - desired_c
 
             # Build feature vector and predict FF offset via RLS model
-            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
+            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time(), room_rate=self._room_temp_rate)
             seeds = self._heat_seeds if is_heating else self._cool_seeds
 
             # Blend seed prediction with learned prediction based on data seen.
