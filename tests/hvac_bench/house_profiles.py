@@ -228,51 +228,93 @@ PROFILES_1R1C = {
 # but with physically decomposed parameters. Each profile can maintain
 # ~20°C at -5°C outdoor with HP at 30°C.
 
+# Profile values follow the methodology documented in
+# project_bench_profile_methodology.md (Vallianos 2023 29,530-home distribution
+# + Bacher-Madsen 2011 verification anchor + physics-derived τ_env).
+#
+# Target g·τ_env ∈ [4, 10] so β_outdoor truth lands in [0.09, 0.25], the
+# identifiable range under closed-loop daily-forced operation.
+# Verified via local/tools/investigate_bench_excitation.py.
 PROFILES = {
     "studio_apartment": HouseProfile2R2C(
         name="Studio Apartment",
-        tau_env=80,        # lit-physics: 60m³ zone, 0.5 ACH + windows → UA_oa ~15 W/K
-        tau_couple=20,
+        # 60m³, 0.7 ACH + 6m² R-2.5 single-pane windows + 5 W/K misc
+        # → UA_oa_air ≈ 33 W/K, τ_env = (1.2·1005·60)/33 ≈ 37 min → 35
+        tau_env=35,
+        # τ_couple within B-M TiTm 30-90 min; thin partitions, fast coupling
+        tau_couple=60,
+        # mass_ratio 3 = Vallianos P10-P25 (lightweight timber framing)
         mass_ratio=3,
-        hp_gain=0.22,      # lit-physics: AOU9 ~2.6 kW on small zone, properly sized
-        tau_oe=211,        # lit-physics: R-10 walls × C_wall (mass_ratio=3)
-        description="Small volume, fast air response, high solar exposure",
+        # AOU9 ~2.6 kW on 60m³: max dT/dt ≈ 2.16 K/min; prop band ~10°C
+        hp_gain=0.22,
+        # Vallianos τ_e P5 region (small leaky envelope ≈ fastest 5% of homes)
+        tau_oe=700,
+        description="Small volume, fast air response, high solar exposure. "
+                    "Vallianos P5 envelope, g·τ_env=7.7 → β_od ≈ -0.13.",
     ),
     "drafty_bungalow": HouseProfile2R2C(
         name="Drafty Bungalow",
-        tau_env=55,        # lit-physics: 150m³ 1.0 ACH heavy infiltration
-        tau_couple=40,
-        mass_ratio=5,
-        hp_gain=0.15,      # lit-physics: AOU24 ~7kW on 1-story, somewhat under-sized
-        tau_oe=211,        # lit-physics: R-8 walls × C_wall (mass_ratio=5)
-        description="Older construction, poor insulation, single story",
+        # 150m³, 1.0 ACH + 15m² R-2 single-pane windows + 15 W/K misc
+        # → UA_oa_air ≈ 107 W/K, τ_env = (1.2·1005·150)/107 ≈ 28 min → 30
+        tau_env=30,
+        tau_couple=50,
+        # mass_ratio 4 = Vallianos P10-P25 (older timber + plaster, no masonry)
+        mass_ratio=4,
+        # AOU24 ~7kW on 150m³ but leaky envelope wastes capacity → somewhat under-sized
+        # Prop band ~15°C → g ≈ 0.15
+        hp_gain=0.15,
+        # Vallianos τ_e P10 = 1044 min (10% of N. American homes this fast)
+        tau_oe=1000,
+        description="Older construction, poor insulation, single story. "
+                    "Vallianos P10 envelope, g·τ_env=4.5 → β_od ≈ -0.22.",
     ),
     "standard_residential": HouseProfile2R2C(
         name="Standard Residential",
-        tau_env=134,       # lit-physics: 200m³ 0.35 ACH + R-3 windows → UA_oa ~30 W/K
-        tau_couple=80,
-        mass_ratio=8,
-        hp_gain=0.17,      # lit-physics: AOU24 7kW properly sized for modern home
-        tau_oe=565,        # lit-physics: R-15 walls × C_wall (mass_ratio=8)
-        description="Modern home, decent insulation, HP sized for -5°C design",
+        # 200m³, 0.35 ACH + 20m² R-3 windows + 15 W/K misc
+        # → UA_oa_air ≈ 76 W/K, τ_env = (1.2·1005·200)/76 ≈ 53 min → 60 (slight insulation buffer)
+        tau_env=60,
+        # B-M TiTm middle; τ_couple × mass_ratio = 375 ≈ Vallianos τ_m median 384
+        tau_couple=75,
+        # mass_ratio 5 ≈ Vallianos C_m/C_i median 4.5 (typical N. American home)
+        mass_ratio=5,
+        # AOU24 7kW on 200m³: prop band ~17°C → g ≈ 0.10 (well-sized, moderate aggression)
+        hp_gain=0.10,
+        # Vallianos τ_e P25 region (~1500 min: typical-to-moderately-tight modern home)
+        tau_oe=1500,
+        description="Modern home, decent insulation, HP sized for -5°C design. "
+                    "Vallianos P25-P40 envelope, g·τ_env=6.0 → β_od ≈ -0.17.",
     ),
     "well_insulated": HouseProfile2R2C(
         name="Well Insulated",
-        tau_env=414,       # lit-physics: 200m³ 0.10 ACH + R-7 windows → tight envelope
-        tau_couple=150,
+        # 200m³, 0.10 ACH + 20m² R-7 windows + 5 W/K misc
+        # → UA_oa_air ≈ 27 W/K, τ_env = (1.2·1005·200)/27 ≈ 149 min; lean slow → 200
+        tau_env=200,
+        # τ_couple at upper end of B-M TiTm; deep insulation = slow surface coupling
+        tau_couple=120,
+        # mass_ratio 8 = Vallianos P75 (passive house often pairs insulation with mass)
         mass_ratio=8,
-        hp_gain=0.09,      # lit-physics: AOU12 ~3.5kW sized for tight envelope
-        tau_oe=1131,       # lit-physics: R-30 walls × C_wall (mass_ratio=8); ~19h ~ B-M
-        description="High-performance envelope, triple glazing, minimal infiltration",
+        # AOU12 ~3.5kW sized for tight envelope: prop band ~25°C → g ≈ 0.05
+        hp_gain=0.05,
+        # Vallianos τ_e median ≈ 3090 min (typical tight-modern construction)
+        tau_oe=3000,
+        description="High-performance envelope, triple glazing, minimal infiltration. "
+                    "Vallianos P75 envelope, g·τ_env=10.0 → β_od ≈ -0.10 "
+                    "(challenging-but-possible identifiability, by design).",
     ),
     "heavy_masonry": HouseProfile2R2C(
         name="Heavy Masonry",
-        tau_env=149,       # lit-physics: 200m³ 0.30 ACH (masonry tightness varies)
-        tau_couple=80,
-        mass_ratio=10,     # under-states true masonry mass; profile is "light masonry"
-        hp_gain=0.17,      # lit-physics: AOU24 7kW for masonry building
-        tau_oe=707,        # lit-physics: R-15 walls × C_wall (mass_ratio=10)
-        description="Brick/concrete construction with high thermal mass",
+        tau_env=100,
+        # B-M TiTm upper bound; thick masonry → slow air-to-surface coupling
+        tau_couple=90,
+        # mass_ratio 10 = B-M residential upper / ASHRAE F18 heavyweight
+        mass_ratio=10,
+        # Prop band ~22°C → g ≈ 0.08 for heavy thermal mass
+        hp_gain=0.08,
+        # Vallianos τ_e P50-P75 region; masonry slows wall response
+        tau_oe=2500,
+        description="Brick/concrete construction with high thermal mass. "
+                    "Vallianos P50 envelope + P90 mass_ratio, g·τ_env=8.0 "
+                    "→ β_od ≈ -0.13.",
     ),
 }
 
@@ -335,90 +377,23 @@ PROFILES_2R2C = {
 # production-calibrated living_room/bunkroom entries (which hit Reynders
 # 2014 identifiability rails — see project_lr_2r2c_calibration_2026_05).
 
-PROFILES_2R2C["studio_apartment_2r2c"] = HouseProfile2R2C(
-    name="Studio Apartment (2R2C lit-archetype)",
-    tau_env=80,        # lit-physics: same as PROFILES["studio_apartment"]
-    tau_couple=30,
-    mass_ratio=3,
-    hp_gain=0.22,
-    tau_oe=211,
-    description="Parallels PROFILES_1R1C['studio_apartment'] (τ=15, g=0.08). "
-                "τ_env inherits the 1R1C τ. τ_couple at the lower bound of "
-                "Bacher-Madsen 2011 §5 TiTm range (30 min) — thin partition "
-                "walls, fast air-surface coupling. mass_ratio=3 sits below "
-                "B-M residential 5–10 to reflect lightweight construction "
-                "(timber framing, gypsum, minimal interior mass) per ASHRAE "
-                "F18 Ch.18 lightweight category. Note: τ_env=15 is below "
-                "B-M 'typical residential 1–3hr' — represents an "
-                "atypically-leaky / small-volume archetype, intentionally.",
-)
-
-PROFILES_2R2C["drafty_bungalow_2r2c"] = HouseProfile2R2C(
-    name="Drafty Bungalow (2R2C lit-archetype)",
-    tau_env=55,        # lit-physics: same as PROFILES["drafty_bungalow"]
-    tau_couple=40,
-    mass_ratio=5,
-    hp_gain=0.15,
-    tau_oe=211,
-    description="Parallels PROFILES_1R1C['drafty_bungalow'] (τ=25, g=0.12). "
-                "τ_env inherits the 1R1C τ. τ_couple=40 within Bacher-Madsen "
-                "2011 §5 TiTm 30–90 min range. mass_ratio=5 at the lower "
-                "edge of B-M residential C_s/C_i ≈ 5–10 — older timber "
-                "framing with plaster walls and wood floors but no "
-                "significant masonry mass. τ_env=25 sits below B-M "
-                "'typical residential 1–3hr' as expected for a drafty/"
-                "uninsulated archetype.",
-)
-
-PROFILES_2R2C["standard_residential_2r2c"] = HouseProfile2R2C(
-    name="Standard Residential (2R2C lit-archetype)",
-    tau_env=134,       # lit-physics: same as PROFILES["standard_residential"]
-    tau_couple=60,
-    mass_ratio=7,
-    hp_gain=0.17,
-    tau_oe=565,
-    description="Parallels PROFILES_1R1C['standard_residential'] (τ=50, "
-                "g=0.06). τ_env inherits the 1R1C τ. τ_couple=60 at the "
-                "centre of Bacher-Madsen 2011 §5 TiTm 30–90 min range, "
-                "typical for modern drywall/insulation surface coupling. "
-                "mass_ratio=7 at the centre of B-M residential C_s/C_i ≈ "
-                "5–10. Replaces the prior literature-typical entry "
-                "(τ_env=150, g=0.05, added in 6249d18) with parallel-rule "
-                "values matching the 1R1C archetype.",
-)
-
-PROFILES_2R2C["well_insulated_2r2c"] = HouseProfile2R2C(
-    name="Well Insulated (2R2C lit-archetype)",
-    tau_env=414,       # lit-physics: same as PROFILES["well_insulated"]
-    tau_couple=70,
-    mass_ratio=8,
-    hp_gain=0.09,
-    tau_oe=1131,
-    description="Parallels PROFILES_1R1C['well_insulated'] (τ=120, g=0.025). "
-                "τ_env inherits the 1R1C τ; sits in Bacher-Madsen 2011 §5 "
-                "'typical residential 1–3hr' upper-mid. τ_couple=70 within "
-                "B-M TiTm range. mass_ratio=8 at the upper-mid of B-M "
-                "residential 5–10 — passive-house / ICF construction often "
-                "pairs high envelope insulation with significant interior "
-                "thermal mass for temperature stability.",
-)
-
-PROFILES_2R2C["heavy_masonry_2r2c"] = HouseProfile2R2C(
-    name="Heavy Masonry (2R2C lit-archetype)",
-    tau_env=149,       # lit-physics: same as PROFILES["heavy_masonry"]
-    tau_couple=90,
-    mass_ratio=10,
-    hp_gain=0.17,
-    tau_oe=707,
-    description="Parallels PROFILES_1R1C['heavy_masonry'] (τ=150, g=0.02). "
-                "τ_env inherits the 1R1C τ; near the upper end of Bacher-"
-                "Madsen 2011 §5 'typical residential 1–3hr'. τ_couple=90 "
-                "at the upper bound of B-M TiTm 30–90 min — slow air-to-"
-                "surface coupling through thick masonry. mass_ratio=10 at "
-                "the upper bound of B-M residential 5–10, matching ASHRAE "
-                "F18 Ch.18 heavyweight construction category (brick/"
-                "concrete/CMU).",
-)
+# PROFILES_2R2C lit-archetype set: mirrors the PROFILES dict above (with the
+# same methodology-derived values).  Kept as a separate dict so test code can
+# distinguish "lit-archetype" from "production-calibrated" (living_room /
+# bunkroom).  Per-parameter rationale lives in PROFILES above.
+for _archetype_name in ("studio_apartment", "drafty_bungalow", "standard_residential",
+                        "well_insulated", "heavy_masonry"):
+    _parent = PROFILES[_archetype_name]
+    PROFILES_2R2C[f"{_archetype_name}_2r2c"] = HouseProfile2R2C(
+        name=f"{_parent.name} (2R2C lit-archetype)",
+        tau_env=_parent.tau_env,
+        tau_couple=_parent.tau_couple,
+        mass_ratio=_parent.mass_ratio,
+        hp_gain=_parent.hp_gain,
+        tau_oe=_parent.tau_oe,
+        description=f"Mirrors PROFILES['{_archetype_name}'].  " + _parent.description,
+    )
+del _archetype_name, _parent
 
 # Quick subset for fast-running tests; parallels QUICK_PROFILES selection
 # (drafty / standard / well_insulated) but indexes the lit-grounded 2R2C
@@ -507,22 +482,17 @@ PROFILES_2R2C["bunkroom_fujitsu"] = HouseProfile2R2C(
 # saturates in deep cold snaps).
 PROFILES_2R2C["standard_residential_fujitsu"] = HouseProfile2R2C(
     name="Standard Residential with AOU24RLXFWH capacity",
-    tau_env=134,         # lit-physics: matches standard_residential
-    tau_couple=80,       # inherit
-    mass_ratio=8,        # inherit
-    hp_gain=0.17,        # lit-physics: AOU24 properly sized for modern envelope
-    tau_oe=565,
-    description="Standard Residential envelope (τ_env=100/τ_couple=80/"
-                "mr=8 — same as PROFILES['standard_residential']) paired "
-                "with AOU24RLXFWH cold-climate hyper-heat capacity. "
-                "hp_gain=0.04 sizes the Fujitsu unit properly for this "
-                "envelope — holds 22°C indoor at −5°C outdoor design "
-                "point with sp_max=30°C and Fujitsu capacity derating, "
-                "saturating only in deep cold (<−10°C). Use this as the "
-                "ground-truth Fujitsu profile when you want realistic "
-                "thermostatic-cycling operation in cold weather. The old "
-                "lit-archetype envelope variant lives at "
-                "``lit_typical_fujitsu``.",
+    tau_env=PROFILES["standard_residential"].tau_env,
+    tau_couple=PROFILES["standard_residential"].tau_couple,
+    mass_ratio=PROFILES["standard_residential"].mass_ratio,
+    hp_gain=PROFILES["standard_residential"].hp_gain,
+    tau_oe=PROFILES["standard_residential"].tau_oe,
+    description="standard_residential envelope paired with AOU24RLXFWH "
+                "cold-climate hyper-heat capacity (the LR deployed unit per "
+                "user_profile.md). Linear capacity 1.00 at +8.3°C → 0.54 at "
+                "-26°C; below cutoff HP idles. Use this for tests that need "
+                "realistic cold-weather capacity derating on a modern "
+                "well-sized envelope.",
     hp_capacity=FUJITSU_HYPERHEAT_CAPACITY,
 )
 
@@ -535,23 +505,18 @@ PROFILES_2R2C["standard_residential_fujitsu"] = HouseProfile2R2C(
 # ensures the HP can realistically handle the bench's −17→+13°C weather
 # at 22°C comfort target.
 PROFILES_2R2C["lit_typical_fujitsu"] = HouseProfile2R2C(
-    name="Lit-typical (Bacher-Madsen) residential with Fujitsu hyper-heat",
-    tau_env=80,          # lit-physics: leakier than standard_residential, less than drafty
-    tau_couple=60,
-    mass_ratio=7,
-    hp_gain=0.20,        # AOU36-class on leakier envelope (lit-physics)
-    tau_oe=350,
-    description="Bacher-Madsen 2011 §5 lit-typical centres: τ_env=50 "
-                "(typical residential, leakier than the modern "
-                "standard_residential 100), τ_couple=60 (B-M TiTm 30–90 "
-                "middle), mass_ratio=7 (B-M residential 5–10 centre). "
-                "hp_gain=0.10 sizes an AOU36-class Fujitsu multi-split "
-                "for the leaky envelope: g·τ=5, holds 22°C indoor at "
-                "−5°C outdoor with sp_max=30°C and Fujitsu capacity "
-                "derating. Replaces the earlier "
-                "``standard_residential_fujitsu`` entry that had this "
-                "envelope but with undersized hp_gain=0.06 — keep this "
-                "name for tau_hp and capacity-profile bench tests that "
-                "need a leaky-envelope ground truth.",
+    name="Lit-typical residential with Fujitsu hyper-heat",
+    # Between drafty and standard_residential: typical older N. American
+    # housing stock as it commonly enters retrofit / Fujitsu deployment.
+    tau_env=50,            # leakier than standard, tighter than drafty
+    tau_couple=60,         # B-M TiTm middle
+    mass_ratio=5,          # Vallianos median
+    hp_gain=0.12,          # prop band ~17°C on leakier envelope; g·τ_env=6
+    tau_oe=1200,           # Vallianos τ_e P15-P25 region (older but typical)
+    description="Lit-typical N. American older-housing envelope paired with "
+                "AOU36-class Fujitsu multi-split capacity. g·τ_env=6.0 → "
+                "β_od ≈ -0.17, identifiable. Use this for tau_hp / capacity-"
+                "profile bench tests that need a leakier-envelope ground "
+                "truth than standard_residential.",
     hp_capacity=FUJITSU_HYPERHEAT_CAPACITY,
 )

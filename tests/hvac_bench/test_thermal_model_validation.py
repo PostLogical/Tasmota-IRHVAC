@@ -159,10 +159,20 @@ class TestHPSteadyState:
         )
 
     def test_2r2c_equilibrium(self, bench_metrics, num_regression):
-        """2R2C steady state should match 1R1C at equilibrium.
+        """2R2C steady state matches the analytical air-node equilibrium.
 
-        At steady state d/dt=0, the wall coupling nets out (wall and air
-        reach same temp), so 2R2C reduces to 1R1C equilibrium.
+        With τ_oe=None (no wall-outdoor coupling): wall reaches T_w = T_a
+        at steady state → 2R2C reduces to 1R1C and the equilibrium is
+            T_a = (T_out/τ_env + g·sp) / (1/τ_env + g).
+
+        With τ_oe finite (A1+ bench): wall has its own decay path to
+        outdoor.  At steady state T_w sits between T_a and T_out.  The
+        air node sees an effective heat-loss coefficient
+            α_eff = 1/τ_env + τ_m / (τ_couple · (τ_m + τ_oe)),
+        where τ_m = τ_couple · mass_ratio.  Equilibrium becomes:
+            T_a = (α_eff·T_out + g·sp) / (α_eff + g).
+        Derivation: solve dT_w/dt=0 for T_w, substitute into dT_a/dt=0,
+        rearrange; τ_oe→∞ recovers the 1R1C formula above.
         """
         profile = PROFILES_2R2C["living_room"]
         T_out = 0.0
@@ -174,15 +184,22 @@ class TestHPSteadyState:
         for tick in range(2000):
             model.step(hp_setpoint=sp, dt_minutes=15.0, mode="heat", tick=tick)
 
-        tau = profile.tau_env
+        tau_env = profile.tau_env
+        tau_c = profile.tau_couple
+        tau_m = tau_c * profile.mass_ratio
+        tau_oe = profile.tau_oe
         g = profile.hp_gain
-        t_eq = (T_out / tau + g * sp) / (1.0 / tau + g)
+        if tau_oe is not None and tau_oe > 0:
+            alpha_eff = 1.0 / tau_env + tau_m / (tau_c * (tau_m + tau_oe))
+        else:
+            alpha_eff = 1.0 / tau_env
+        t_eq = (alpha_eff * T_out + g * sp) / (alpha_eff + g)
         bench_metrics["final_room_temp"] = model.room_temp
         bench_metrics["t_eq_analytical"] = t_eq
         check_bench_metrics(num_regression, bench_metrics)
         assert abs(model.room_temp - t_eq) < SS_TOL, (
-            f"2R2C didn't converge to 1R1C analytical equilibrium: "
-            f"{model.room_temp:.3f} vs {t_eq:.3f}"
+            f"2R2C didn't converge to analytical equilibrium: "
+            f"{model.room_temp:.3f} vs {t_eq:.3f} (α_eff={alpha_eff:.5f})"
         )
 
     def test_equilibrium_below_setpoint(self, bench_metrics, num_regression):
@@ -204,10 +221,18 @@ class TestHPSteadyState:
         for tick in range(2000):
             model.step(hp_setpoint=sp, dt_minutes=15.0, mode="heat", tick=tick)
 
-        # Analytical equilibrium (HP always on) for outdoor=0:
-        tau = profile.tau_env
+        # Analytical equilibrium (HP always on) for outdoor=0.
+        # See test_2r2c_equilibrium for the α_eff derivation.
+        tau_env = profile.tau_env
+        tau_c = profile.tau_couple
+        tau_m = tau_c * profile.mass_ratio
+        tau_oe = profile.tau_oe
         g = profile.hp_gain
-        t_eq_always_on = (0.0 / tau + g * sp) / (1.0 / tau + g)
+        if tau_oe is not None and tau_oe > 0:
+            alpha_eff = 1.0 / tau_env + tau_m / (tau_c * (tau_m + tau_oe))
+        else:
+            alpha_eff = 1.0 / tau_env
+        t_eq_always_on = (alpha_eff * 0.0 + g * sp) / (alpha_eff + g)
         bench_metrics["final_room_temp"] = model.room_temp
         bench_metrics["t_eq_always_on"] = t_eq_always_on
         check_bench_metrics(num_regression, bench_metrics)
