@@ -186,8 +186,8 @@ class ModelInputManager:
 
     @property
     def n_model_inputs(self) -> int:
-        """Total non-intercept feature count: outdoor_delta + model_inputs + ToD."""
-        return 1 + len(self._model_inputs) + N_TOD_FEATURES
+        """Total non-intercept feature count: outdoor_delta + model_inputs + room_rate + ToD."""
+        return 1 + len(self._model_inputs) + 1 + N_TOD_FEATURES
 
     def update_outdoor_temp(self, state_value: str, unit: str) -> None:
         """Update outdoor temperature from a sensor reading, converting to °C.
@@ -346,17 +346,21 @@ class ModelInputManager:
 
     def build_feature_vector(
         self, outdoor_delta: float, wall_time: float | None = None,
+        room_rate: float = 0.0,
     ) -> list[float]:
-        """Build feature vector [1, outdoor_delta, inputs..., sin_hour, cos_hour].
+        """Build feature vector [1, outdoor_delta, inputs..., room_rate, sin/cos].
 
-        WLS family-B restructuring A3: when ``outdoor_delta_tau > 0`` and
-        the EMA state has been seeded by a prior ``update_lag_filters``,
-        the filtered OD is used in place of the raw ``outdoor_delta``
-        argument.  This keeps the online path symmetric with batch-side
-        pre-filtering (A1/A2) and with solar / heat_source EMA inputs.
-        Cold-start callers (boot, FF-only fallback, bumpless transfer
-        before a tick) pass the raw value and may not have a primed
-        filter state — in that case the raw passes through unchanged.
+        Workstream B: room_rate inserted between model_inputs and TOD as a
+        thermal-storage regressor (C·dT/dt). Callers without a meaningful
+        room_rate (cold-start, FF-only fallback) pass the default 0.0 —
+        equivalent to "no storage observation this tick" which is the right
+        cold-start behavior. B3 layers a cadence-derived EMA on this signal
+        for noise reduction; pre-EMA value is what we accept here, callers
+        compute the filter elsewhere if needed.
+
+        WLS family-B A3: when ``outdoor_delta_tau > 0`` and the EMA state
+        has been seeded by a prior ``update_lag_filters``, the filtered OD
+        is used in place of the raw ``outdoor_delta`` argument.
         """
         od = outdoor_delta
         if self.outdoor_delta_tau > 0 and self._outdoor_delta_filtered is not None:
@@ -364,16 +368,24 @@ class ModelInputManager:
         x: list[float] = [1.0, od]
         for i in range(len(self._model_inputs)):
             x.append(self.filtered[i])
+        x.append(room_rate)
         sin_h, cos_h = tod_features(wall_time)
         x.append(sin_h)
         x.append(cos_h)
         return x
 
     def build_feature_names(self) -> list[str]:
-        """Return ordered feature names matching build_feature_vector layout."""
+        """Return ordered feature names matching build_feature_vector layout.
+
+        Order: intercept, outdoor_delta, model_inputs..., room_rate, sin/cos.
+        room_rate inserted between model_inputs and TOD features so sin/cos
+        stay at the last two indices (preserved positional access patterns).
+        Workstream B (storage term + filter relaxation).
+        """
         names: list[str] = ["intercept", "outdoor_delta"]
         for m_input in self._model_inputs:
             names.append(m_input.get("name", f"input_{len(names) - 2}"))
+        names.append("room_rate")
         names.extend(TOD_FEATURE_NAMES)
         return names
 

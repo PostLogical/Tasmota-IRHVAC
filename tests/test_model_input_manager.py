@@ -121,23 +121,25 @@ class TestFeatureVector:
     """Tests for build_feature_vector."""
 
     def test_basic_vector(self):
-        """Feature vector is [1, outdoor_delta, filtered_inputs...]."""
+        """Feature vector is [1, outdoor_delta, filtered_inputs..., room_rate, sin/cos]."""
         mgr = ModelInputManager(model_inputs=[STOVE_INPUT], outdoor_temp_sensor=None)
         mgr.filtered[0] = 0.75
         x = mgr.build_feature_vector(10.0)
-        # [intercept, outdoor_delta, stove_filtered, sin_hour, cos_hour]
+        # [intercept, outdoor_delta, stove_filtered, room_rate, sin_hour, cos_hour]
         assert x[:3] == [1.0, 10.0, 0.75]
-        assert len(x) == 5  # +2 for ToD features (sin_hour, cos_hour)
-        # wall_time=None → ToD features are 0.0
+        assert len(x) == 6  # +1 room_rate (Workstream B) +2 ToD
+        # default room_rate=0.0 (cold-start signal)
         assert x[3] == 0.0
+        # wall_time=None → ToD features are 0.0
         assert x[4] == 0.0
+        assert x[5] == 0.0
 
     def test_empty_inputs(self):
-        """No model inputs → vector is [1, outdoor_delta, sin_hour, cos_hour]."""
+        """No model inputs → [1, outdoor_delta, room_rate, sin_hour, cos_hour]."""
         mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
         x = mgr.build_feature_vector(5.0)
         assert x[:2] == [1.0, 5.0]
-        assert len(x) == 4  # intercept + outdoor_delta + 2 ToD
+        assert len(x) == 5  # intercept + outdoor_delta + room_rate + 2 ToD
 
 
 class TestOutdoorTemp:
@@ -542,7 +544,7 @@ class TestNamedFeatures:
             outdoor_temp_sensor=None,
         )
         names = mgr.build_feature_names()
-        assert names == ["intercept", "outdoor_delta", "Stove", "LR Delta", "sin_hour", "cos_hour"]
+        assert names == ["intercept", "outdoor_delta", "Stove", "LR Delta", "room_rate", "sin_hour", "cos_hour"]
 
     def test_build_named_features(self):
         mgr = ModelInputManager(
@@ -604,15 +606,17 @@ class TestTimeOfDayFeatures:
         mgr = ModelInputManager(model_inputs=[], outdoor_temp_sensor=None)
         six_am_utc = datetime(2026, 1, 15, 6, 0, 0, tzinfo=timezone.utc)
         x = mgr.build_feature_vector(5.0, wall_time=six_am_utc.timestamp())
-        assert len(x) == 4  # intercept + outdoor_delta + 2 ToD
-        assert abs(x[2] - 1.0) < 0.01  # sin(6h) ≈ 1
-        assert abs(x[3]) < 0.01  # cos(6h) ≈ 0
+        assert len(x) == 5  # intercept + outdoor_delta + room_rate + 2 ToD
+        # x[2] = room_rate (default 0.0), x[3] = sin_hour, x[4] = cos_hour
+        assert x[2] == 0.0  # room_rate default
+        assert abs(x[3] - 1.0) < 0.01  # sin(6h) ≈ 1
+        assert abs(x[4]) < 0.01  # cos(6h) ≈ 0
 
     def test_n_model_inputs_includes_tod(self):
-        """n_model_inputs counts outdoor_delta + model inputs + 2 ToD features."""
+        """n_model_inputs counts outdoor_delta + model inputs + room_rate + 2 ToD."""
         mgr = ModelInputManager(model_inputs=[STOVE_INPUT], outdoor_temp_sensor=None)
-        # 1 (outdoor_delta) + 1 (stove) + 2 (ToD) = 4
-        assert mgr.n_model_inputs == 4
+        # 1 (outdoor_delta) + 1 (stove) + 1 (room_rate) + 2 (ToD) = 5
+        assert mgr.n_model_inputs == 5
 
 
 class TestOutdoorDeltaLagFilter:

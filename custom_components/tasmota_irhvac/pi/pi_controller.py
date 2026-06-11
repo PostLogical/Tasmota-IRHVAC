@@ -734,6 +734,16 @@ class PIController:
                 scale=float(m_input.get("typical_value", 0.5)),
                 frozen_at_init=True,
             ))
+        # Workstream B: room_rate (dT/dt) as a thermal-storage regressor.
+        # Seed=0 (no prior — capacity isn't known a priori), unclamped, scale=0.01
+        # (typical |room_rate| during transients ~0.01-0.05 °C/min), frozen at
+        # cold start. β captures C·dT/dt — should converge negative (positive
+        # dT/dt means room is rising, needing less HP). See future_work #152.
+        specs.append(FeatureSpec(
+            name="room_rate", role="storage",
+            seed_heat=0.0, seed_cool=0.0,
+            clamp=None, scale=0.01, frozen_at_init=True,
+        ))
         # Time-of-day sinusoidal features: automatic diurnal decorrelation.
         # Seeds=0 (no directional prior — direction depends on orientation/
         # schedule), unclamped, scale=0.7 (σ of sin/cos over 24h = 1/√2),
@@ -1879,8 +1889,13 @@ class PIController:
         # from the setpoint-target closed-loop convention above.  See
         # ``modular-cuddling-duckling.md`` Phase 2 "Idle-rate prediction
         # source" for the triangulation design.
+        # Rate-WLS uses room_rate as the TARGET, so exclude it from features.
+        # (Workstream B added room_rate as a setpoint-WLS regressor; rate-WLS
+        # is the parallel rate-target path — see weighted_least_squares_rate
+        # docstring.)
         rate_feature_order = (
-            self._feature_order[:2] + ["hp_offset"] + self._feature_order[2:]
+            self._feature_order[:2] + ["hp_offset"]
+            + [n for n in self._feature_order[2:] if n != "room_rate"]
         )
         rate_result = weighted_least_squares_rate(
             self._greybox_buffer.get_all(),

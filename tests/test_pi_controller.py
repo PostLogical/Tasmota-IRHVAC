@@ -2909,8 +2909,8 @@ class TestSupplementalAutoModelInputs:
             }],
         })
         entity = FakePIEntity(config)
-        # 1 (outdoor_delta) + 1 (manual) + 1 (auto) + 2 (ToD) = 5
-        assert entity._pi._n_model_inputs == 5
+        # 1 (outdoor_delta) + 1 (manual) + 1 (auto) + 1 (room_rate) + 2 (ToD) = 6
+        assert entity._pi._n_model_inputs == 6
 
 
 # ── Ki-Changed Integral Scaling on Restore (L474-479) ───────────────
@@ -7907,19 +7907,19 @@ class TestPIControllerCoverageGaps:
         pi = entity._pi
         gb_result = MagicMock(spec=GreyboxResult)
         bridge = GreyboxBridgeResult(
-            beta=[None, -0.25, None, None],  # outdoor_delta has value, others None
-            beta_std_err=[float("inf"), 0.05, float("inf"), float("inf")],
+            beta=[None, -0.25, None, None, None],  # outdoor_delta has value, others None
+            beta_std_err=[float("inf"), 0.05, float("inf"), float("inf"), float("inf")],
             tau_eff=100.0, k_eff=1.0,
             gates_passed=True, gate_details={},
             greybox=gb_result,
         )
         wls_result = BatchResult(
             n_total=40, n_eligible=40,
-            beta_batch=[0.5, -0.25, 0.0, 0.0],
-            beta_current=[0.5, -0.25, 0.0, 0.0],
+            beta_batch=[0.5, -0.25, 0.0, 0.0, 0.0],
+            beta_current=[0.5, -0.25, 0.0, 0.0, 0.0],
             residual_rms=0.01, max_coeff_change_pct=0.0,
             recommend_update=False,
-            beta_std_err=[0.1, 0.05, 0.5, 0.5],
+            beta_std_err=[0.1, 0.05, 0.5, 0.5, 0.5],
         )
         # Direct call — exercises the WLS-only log branch for None bridge entries
         pi._log_greybox_wls_comparison(bridge, wls_result)

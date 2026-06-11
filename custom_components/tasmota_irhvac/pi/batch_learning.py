@@ -514,11 +514,17 @@ def build_feature_vector_from_raw(
 
     od_raw = obs.outdoor_temp_c - obs.regressor_reference
     od_override: float | None = None
+    rr_override: float | None = None
     if filtered_overrides is not None:
         od_override = filtered_overrides.get("outdoor_delta")
+        rr_override = filtered_overrides.get("room_rate")
+    # B1: room_rate as a regressor. Captures thermal storage (C·dT/dt) so the
+    # integral wind-up during transients doesn't get baked into outdoor_delta β.
+    # See [[lively-greeting-lightning]] Workstream B + future_work #152.
     features: dict[str, float] = {
         "intercept": 1.0,
         "outdoor_delta": od_override if od_override is not None else od_raw,
+        "room_rate": rr_override if rr_override is not None else obs.room_rate,
     }
 
     for m_input in model_inputs:
