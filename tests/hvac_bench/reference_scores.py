@@ -65,24 +65,28 @@ REFERENCE_SCORES: dict[str, dict[str, dict[float, dict[str, ScoreExpectation]]]]
     "lr_heat_step": {
         "naive_bang_bang": {
             15.0: {
-                "tdis_tot": ScoreExpectation(58.416, 0.5),       # K·h, dominated by deep undershoot
-                "ener_tot": ScoreExpectation(6.046, 0.05),        # kWh
-                "peak_kw": ScoreExpectation(0.241, 0.005),
-                "cold_time_h": ScoreExpectation(30.25, 0.5),
-                "warm_time_h": ScoreExpectation(29.75, 0.5),
-                "setpoint_changes": ScoreExpectation(232, 5),     # rails alternate every other tick
+                # Re-locked 2026-06-10 (bench-fix v3 LR profile re-derivation):
+                # hp_gain 0.04 → 0.15, τ_env 100 → 33.  Naive bang-bang HP
+                # power per tick is ~4× larger → tdis_tot ~5×, ener_tot ~2.5×.
+                # Tolerances scaled proportionally to maintain ~1-2% relative.
+                "tdis_tot": ScoreExpectation(301.44, 2.0),        # K·h, deep undershoot
+                "ener_tot": ScoreExpectation(15.382, 0.15),       # kWh
+                "peak_kw": ScoreExpectation(0.874, 0.010),
+                "cold_time_h": ScoreExpectation(35.75, 0.5),
+                "warm_time_h": ScoreExpectation(36.00, 0.5),
+                "setpoint_changes": ScoreExpectation(286, 8),
             },
             3.0: {
-                # Locked #102 (2026-05-14).  At 3-min naive bang-bang's
-                # rail-alternation cycle is much shorter (5× more ticks
-                # per wall-clock) so K·h-of-discomfort is much smaller
-                # — discriminative ratio vs well-tuned still > 600×.
-                "tdis_tot": ScoreExpectation(6.185, 0.5),
-                "ener_tot": ScoreExpectation(6.588, 0.10),
-                "peak_kw": ScoreExpectation(0.255, 0.005),
-                "cold_time_h": ScoreExpectation(13.9, 0.5),
-                "warm_time_h": ScoreExpectation(12.5, 0.5),
-                "setpoint_changes": ScoreExpectation(494, 15),
+                # Re-locked 2026-06-10 (bench-fix v3 LR).  At 3-min the
+                # rail-alternation cycle is shorter (~5× tick rate) so
+                # tdis_tot is smaller per K·h-of-discomfort but still
+                # discriminative vs well-tuned.
+                "tdis_tot": ScoreExpectation(42.857, 0.7),
+                "ener_tot": ScoreExpectation(20.794, 0.20),
+                "peak_kw": ScoreExpectation(1.039, 0.010),
+                "cold_time_h": ScoreExpectation(28.75, 0.5),
+                "warm_time_h": ScoreExpectation(28.55, 0.5),
+                "setpoint_changes": ScoreExpectation(1158, 20),
             },
         },
         # Relocked 2026-05-09 (#84 Stage C): replaced bench's global
@@ -152,22 +156,22 @@ REFERENCE_SCORES: dict[str, dict[str, dict[float, dict[str, ScoreExpectation]]]]
     "lr_cool_step": {
         "naive_bang_bang": {
             15.0: {
-                "tdis_tot": ScoreExpectation(28.548, 0.5),
-                "ener_tot": ScoreExpectation(1.413, 0.03),
-                "peak_kw": ScoreExpectation(0.075, 0.003),
-                "cold_time_h": ScoreExpectation(26.25, 0.5),
-                "warm_time_h": ScoreExpectation(21.25, 0.5),
-                "setpoint_changes": ScoreExpectation(175, 5),
+                # Re-locked 2026-06-10 (bench-fix v3 LR re-derivation).
+                "tdis_tot": ScoreExpectation(144.04, 1.5),
+                "ener_tot": ScoreExpectation(4.046, 0.08),
+                "peak_kw": ScoreExpectation(0.228, 0.005),
+                "cold_time_h": ScoreExpectation(35.75, 0.5),
+                "warm_time_h": ScoreExpectation(28.25, 0.5),
+                "setpoint_changes": ScoreExpectation(231, 8),
             },
             3.0: {
-                # Locked #102 (2026-05-14).  Cool-mode bang-bang: shorter
-                # rail-alternation cycle at 3-min reduces tdis_tot ~10×.
-                "tdis_tot": ScoreExpectation(3.171, 0.30),
-                "ener_tot": ScoreExpectation(1.541, 0.03),
-                "peak_kw": ScoreExpectation(0.086, 0.003),
-                "cold_time_h": ScoreExpectation(10.65, 0.5),
-                "warm_time_h": ScoreExpectation(8.15, 0.5),
-                "setpoint_changes": ScoreExpectation(325, 15),
+                # Re-locked 2026-06-10 (bench-fix v3 LR).
+                "tdis_tot": ScoreExpectation(24.717, 0.5),
+                "ener_tot": ScoreExpectation(4.864, 0.08),
+                "peak_kw": ScoreExpectation(0.292, 0.005),
+                "cold_time_h": ScoreExpectation(26.50, 0.5),
+                "warm_time_h": ScoreExpectation(18.30, 0.5),
+                "setpoint_changes": ScoreExpectation(753, 20),
             },
         },
         "well_tuned_pi": {
@@ -221,23 +225,22 @@ REFERENCE_SCORES: dict[str, dict[str, dict[float, dict[str, ScoreExpectation]]]]
     "lr_heat_with_solar": {
         "naive_bang_bang": {
             15.0: {
-                "tdis_tot": ScoreExpectation(58.187, 0.5),
-                "ener_tot": ScoreExpectation(5.762, 0.05),
-                "peak_kw": ScoreExpectation(0.250, 0.005),
-                "cold_time_h": ScoreExpectation(30.75, 0.5),
-                "warm_time_h": ScoreExpectation(30.75, 0.5),
-                "setpoint_changes": ScoreExpectation(238, 5),
+                # Re-locked 2026-06-10 (bench-fix v3 LR re-derivation).
+                "tdis_tot": ScoreExpectation(293.91, 2.0),
+                "ener_tot": ScoreExpectation(14.749, 0.15),
+                "peak_kw": ScoreExpectation(0.866, 0.010),
+                "cold_time_h": ScoreExpectation(36.0, 0.5),
+                "warm_time_h": ScoreExpectation(36.0, 0.5),
+                "setpoint_changes": ScoreExpectation(287, 8),
             },
             3.0: {
-                # Locked #102 (2026-05-14).  Solar input doesn't change
-                # naive bang-bang behaviour materially (it doesn't react to
-                # FF inputs); ~same shape as lr_heat_step at 3-min.
-                "tdis_tot": ScoreExpectation(6.210, 0.5),
-                "ener_tot": ScoreExpectation(6.300, 0.10),
-                "peak_kw": ScoreExpectation(0.258, 0.005),
-                "cold_time_h": ScoreExpectation(14.0, 0.5),
-                "warm_time_h": ScoreExpectation(13.0, 0.5),
-                "setpoint_changes": ScoreExpectation(494, 15),
+                # Re-locked 2026-06-10 (bench-fix v3 LR).
+                "tdis_tot": ScoreExpectation(42.933, 0.7),
+                "ener_tot": ScoreExpectation(19.939, 0.20),
+                "peak_kw": ScoreExpectation(1.028, 0.010),
+                "cold_time_h": ScoreExpectation(28.75, 0.5),
+                "warm_time_h": ScoreExpectation(28.75, 0.5),
+                "setpoint_changes": ScoreExpectation(1130, 25),
             },
         },
         "well_tuned_pi": {

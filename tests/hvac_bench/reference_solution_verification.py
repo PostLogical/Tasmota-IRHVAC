@@ -107,57 +107,49 @@ RICHARDSON_SCORES: dict[
     #
     # Heat scenario, 3 days, outdoor base -5°C, desired 20.5°C.
     "lr_heat_step": {
-        # Naive bang-bang's tdis_tot cycle rate IS the tick rate.
-        # Sequence (15,5,1min): 58.4, 12.4, 1.0 K·h.  Spread=57.4.  Math
-        # regime is power-law clean (limit-cycle aliasing follows h^1).
+        # Re-locked 2026-06-10 (bench-fix v3 LR re-derivation).
+        # Naive bang-bang at v3 LR profile: HP gain 4× larger → bigger
+        # swings, tdis_tot ~10×, ener_tot ~3×, peak_kw ~4×.
         "naive_bang_bang": {
             "tdis_tot": SolutionVerificationExpectation(
-                value_at_finest=1.03,
-                value_tolerance=0.30,
-                bound_max=60.0,             # spread-dominated; controller property
-                expected_in_regime=True,    # math regime is fine, magnitude isn't
+                value_at_finest=10.08,
+                value_tolerance=1.0,
+                bound_max=300.0,            # spread-dominated; controller property
+                expected_in_regime=True,
             ),
             "ener_tot": SolutionVerificationExpectation(
-                value_at_finest=6.68,
-                value_tolerance=0.10,
-                bound_max=1.0,
+                value_at_finest=22.14,
+                value_tolerance=0.30,
+                bound_max=8.0,
                 expected_in_regime=True,
             ),
             "peak_kw": SolutionVerificationExpectation(
-                value_at_finest=0.262,
-                value_tolerance=0.010,
-                bound_max=0.05,
-                expected_in_regime=False,   # peak essentially flat; nan order
+                value_at_finest=1.048,
+                value_tolerance=0.030,
+                bound_max=0.20,
+                expected_in_regime=True,    # order=1.64 at v3 (was False with nan order)
             ),
         },
-        # well-tuned PI: tdis_tot is non-monotonic at the finer grids
-        # (0.22 @ 15-min → 0.01 @ 5-min → 0.03 @ 1-min) — the controller's
-        # warm-up transient is so small that 1-min residuals are dominated
-        # by sensor noise / anomaly events, not by discretization error.
-        # Power-law fit fails → fallback regime.  Real shape change from
-        # operating in a finer regime than the test was originally locked
-        # for; not a regression.
+        # well-tuned PI at v3 LR: tdis_tot value~0.08 (essentially zero
+        # at 1min — well-tuned controller recovers fast), ener_tot ~20.2
+        # (~3× from v3 LR HP authority), peak_kw ~0.70.
         "well_tuned_pi": {
             "tdis_tot": SolutionVerificationExpectation(
-                value_at_finest=0.033,
-                value_tolerance=0.10,       # essentially zero; absolute tolerance
-                bound_max=0.5,
-                expected_in_regime=False,   # noise-floor; non-monotonic
+                value_at_finest=0.085,
+                value_tolerance=0.20,
+                bound_max=1.2,              # raised; v3 sees gci=1.05 spread=0.34
+                expected_in_regime=False,   # power-law fit still fails
             ),
             "ener_tot": SolutionVerificationExpectation(
-                value_at_finest=6.006,
-                value_tolerance=0.05,
-                bound_max=0.10,
-                # Flipped False→True in #126 (2026-05-30) Ki=0.7 retune.
-                # At higher Ki the controller is more responsive, the energy
-                # trajectory is cleaner across cadences, and the power-law
-                # fit succeeds (observed order ~0.87).
-                expected_in_regime=True,
+                value_at_finest=20.23,
+                value_tolerance=0.30,
+                bound_max=8.0,
+                expected_in_regime=False,   # order=nan (fallback) at v3
             ),
             "peak_kw": SolutionVerificationExpectation(
-                value_at_finest=0.227,
-                value_tolerance=0.010,
-                bound_max=0.05,
+                value_at_finest=0.700,
+                value_tolerance=0.030,
+                bound_max=0.20,
                 expected_in_regime=True,
             ),
         },
@@ -166,48 +158,45 @@ RICHARDSON_SCORES: dict[
     #
     # Cool scenario, 3 days, outdoor base 28°C, desired 23°C.
     "lr_cool_step": {
-        # Same limit-cycle aliasing as heat.  Sequence (15,5,1min):
-        # 28.5, 6.3, 0.65.
+        # Re-locked 2026-06-10 (bench-fix v3 LR re-derivation).
         "naive_bang_bang": {
             "tdis_tot": SolutionVerificationExpectation(
-                value_at_finest=0.65,
-                value_tolerance=0.20,
-                bound_max=30.0,
+                value_at_finest=6.41,
+                value_tolerance=0.50,
+                bound_max=150.0,
                 expected_in_regime=True,
             ),
             "ener_tot": SolutionVerificationExpectation(
-                value_at_finest=1.57,
-                value_tolerance=0.05,
-                bound_max=0.30,
-                expected_in_regime=True,
+                value_at_finest=5.23,
+                value_tolerance=0.15,
+                bound_max=1.5,
+                expected_in_regime=False,   # order=1.00 fallback at v3
             ),
             "peak_kw": SolutionVerificationExpectation(
-                value_at_finest=0.087,
-                value_tolerance=0.010,
-                bound_max=0.05,
-                expected_in_regime=True,
+                value_at_finest=0.325,
+                value_tolerance=0.030,
+                bound_max=0.20,
+                expected_in_regime=False,   # order=0.41 at v3
             ),
         },
-        # well-tuned PI cool: similar noise-floor regime shift at fine
-        # grids (sequence 0.30 @ 15-min → 0.225 @ 5-min → 0.224 @ 1-min,
-        # essentially saturated at the noise floor).
+        # well-tuned PI cool at v3 LR: tdis_tot~1.24, ener_tot~4.97, peak_kw~0.16
         "well_tuned_pi": {
             "tdis_tot": SolutionVerificationExpectation(
-                value_at_finest=0.224,
-                value_tolerance=0.10,
-                bound_max=0.20,
-                expected_in_regime=False,   # noise-floor; nearly flat at fine grids
+                value_at_finest=1.245,
+                value_tolerance=0.20,
+                bound_max=2.0,
+                expected_in_regime=False,
             ),
             "ener_tot": SolutionVerificationExpectation(
-                value_at_finest=1.446,
-                value_tolerance=0.05,
-                bound_max=0.020,
+                value_at_finest=4.974,
+                value_tolerance=0.15,
+                bound_max=2.0,
                 expected_in_regime=False,
             ),
             "peak_kw": SolutionVerificationExpectation(
-                value_at_finest=0.046,
-                value_tolerance=0.010,
-                bound_max=0.020,
+                value_at_finest=0.164,
+                value_tolerance=0.030,
+                bound_max=0.10,
                 expected_in_regime=False,
             ),
         },
@@ -220,48 +209,45 @@ RICHARDSON_SCORES: dict[
     # aliased against the sweep, so this scenario was excluded from
     # solution verification.
     "lr_heat_with_solar": {
-        # Same limit-cycle aliasing as lr_heat_step at (15, 5, 1).
+        # Re-locked 2026-06-10 (bench-fix v3 LR re-derivation).
         "naive_bang_bang": {
             "tdis_tot": SolutionVerificationExpectation(
-                value_at_finest=1.07,
-                value_tolerance=0.30,
-                bound_max=60.0,
+                value_at_finest=10.14,
+                value_tolerance=1.0,
+                bound_max=300.0,
                 expected_in_regime=True,
             ),
             "ener_tot": SolutionVerificationExpectation(
-                value_at_finest=6.40,
-                value_tolerance=0.10,
-                bound_max=1.0,
+                value_at_finest=21.24,
+                value_tolerance=0.30,
+                bound_max=8.0,
                 expected_in_regime=True,
             ),
             "peak_kw": SolutionVerificationExpectation(
-                value_at_finest=0.267,
-                value_tolerance=0.010,
-                bound_max=0.05,
+                value_at_finest=1.044,
+                value_tolerance=0.030,
+                bound_max=0.20,
                 expected_in_regime=True,
             ),
         },
-        # well-tuned PI with solar: tdis_tot sequence (15,5,1min):
-        # 0.70, 0.47, 0.25.  Solar disturbance keeps the warm-up
-        # signal larger than lr_heat_step at the noise floor, but
-        # power-law fit still fails → fallback.
+        # well-tuned PI with solar at v3 LR.
         "well_tuned_pi": {
             "tdis_tot": SolutionVerificationExpectation(
-                value_at_finest=0.253,
-                value_tolerance=0.10,
-                bound_max=1.0,
+                value_at_finest=0.463,
+                value_tolerance=0.20,
+                bound_max=1.5,
                 expected_in_regime=False,
             ),
             "ener_tot": SolutionVerificationExpectation(
-                value_at_finest=5.726,
-                value_tolerance=0.05,
-                bound_max=0.10,
-                expected_in_regime=False,
+                value_at_finest=19.34,
+                value_tolerance=0.30,
+                bound_max=8.0,
+                expected_in_regime=True,   # flipped True; v3 order=2.37 (was False)
             ),
             "peak_kw": SolutionVerificationExpectation(
-                value_at_finest=0.228,
-                value_tolerance=0.010,
-                bound_max=0.05,
+                value_at_finest=0.697,
+                value_tolerance=0.030,
+                bound_max=0.20,
                 expected_in_regime=True,
             ),
         },
