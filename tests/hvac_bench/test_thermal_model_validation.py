@@ -257,11 +257,30 @@ class TestHPCycling:
         solar can push the room the last fraction of a degree past setpoint.
         With cold outdoor, the HP equilibrium is too far below setpoint
         for solar alone to bridge the gap.
+
+        Re-tuned 2026-06-11 for bench-fix v3 LR (hp_gain=0.15, α_eff=0.034,
+        τ_oe=800).  HP-only equilibrium at T_out=19°C, sp=20.5°C is
+        20.24°C — same ballpark as pre-v3 LR's 20.20°C.  What changed
+        between pre-v3 and v3 was solar's steady-state temperature lift,
+        not the HP's standalone behavior or solar's input rate (which
+        stayed at solar_gain × solar_proxy = 0.05 × 0.8 = 0.04 K/min):
+          1. Envelope is faster (τ_env 100 → 33 min) → more heat lost
+             to outdoor per °C of overheat.
+          2. HP modulates harder per °C error (g 0.04 → 0.15) → as room
+             warms, HP backs off proportionally more.
+          3. Wall has its own outdoor path now (τ_oe=800 vs None) →
+             solar going through the solar_wall_fraction=0.7 split
+             partially leaks through wall→outdoor instead of reaching
+             the air node.
+        Net: same Q_solar = 0.04 K/min produces only 0.22°C lift in v3
+        vs 0.80°C lift pre-v3.  To restore the test's "solar pushes
+        past sp" premise on v3, bumped solar_gain 0.05 → 0.08 so the
+        scenario delivers enough solar to actually push past setpoint.
         """
         profile = PROFILES_2R2C["living_room"]
         model = ThermalModel2R2C(
             profile=profile, initial_temp=20.0, outdoor_temp=19.0,
-            sensor_noise_sigma=0.0, solar_gain=0.05,  # strong solar
+            sensor_noise_sigma=0.0, solar_gain=0.08,  # strong solar (v3-tuned)
         )
         sp = 20.5
         hp_on_ticks = 0
