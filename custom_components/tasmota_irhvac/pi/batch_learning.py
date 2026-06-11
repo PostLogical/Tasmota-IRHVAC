@@ -2531,11 +2531,18 @@ def weighted_least_squares(
     Returns None if insufficient eligible observations.
     """
     # ── Phase 1: Filter & classify ──────────────────────────────────
+    # Workstream B5: relax the equilibrium-only admission filter (was
+    # |room_rate| < 0.02). With room_rate now a regressor (B1.5), the
+    # transient observations β_storage needs to identify are no longer
+    # confounders — they're the signal. Replace with an extreme-outlier
+    # rejection at 5× the old threshold to catch sensor glitches without
+    # excluding legitimate transients. HP-uncertainty filter stays.
+    _outlier_room_rate = max(room_rate_threshold * 5.0, 0.1)
     eligible = [
         o for o in observations
         if not o.clamped
         and o.hp_setpoint is not None
-        and abs(o.room_rate) < room_rate_threshold
+        and abs(o.room_rate) < _outlier_room_rate
         and not o.hp_contribution_uncertain
     ]
 
@@ -2556,7 +2563,14 @@ def weighted_least_squares(
     for o in base_eligible:
         assert o.hp_setpoint is not None
         y_base.append(o.hp_setpoint - o.current_c)
-    w_base = [1.0 / (1.0 + (o.room_rate / room_rate_threshold) ** 2) for o in base_eligible]
+    # Workstream B6: uniform weights. The old 1/(1+(rate/thr)²) weighting
+    # downweighted transient observations — exactly the observations β_storage
+    # needs to identify. With B1.5's storage column absorbing the rate-of-
+    # change signal, transients are no longer confounders; uniform weighting
+    # respects them as full information. Outlier rejection (B5) still gates
+    # admission. Per Skogestad/Ljung Sys ID: weighting should reflect
+    # measurement noise, not signal magnitude.
+    w_base = [1.0] * m_base
 
     # Workstream B1.5: include room_rate as a state-derived base regressor
     # when feature_order requests it. Theory: heat-balance ODE rearranged for

@@ -1276,10 +1276,18 @@ def _snapshot_coefs(pi, batch_count, model_inputs, true_coefs, trajectory,
 
 
 def _get_coef_state(pi, model_inputs, true_coefs, mode="heat"):
-    """Get current coefficients and errors vs truth."""
+    """Get current coefficients and errors vs truth.
+
+    Names are sourced from the controller's actual feature_order so any
+    additions (Workstream B's room_rate, future regressors) automatically
+    surface in final_coefs. Falls back to the pre-B layout for callers
+    without the attribute.
+    """
     rls = _mode_rls(pi, mode)
     coef_dict = rls.get_coefficients()
-    names = ["intercept", "outdoor_delta"] + [mi.name for mi in model_inputs]
+    names = list(getattr(pi, "_feature_order", []))
+    if not names:
+        names = ["intercept", "outdoor_delta"] + [mi.name for mi in model_inputs]
     current = {}
     errors = {}
     for idx, name in enumerate(names):

@@ -165,17 +165,20 @@ class TestWeightedLeastSquares:
         )
         assert result is None  # all excluded
 
-    def test_excludes_unstable(self):
-        """Observations with high room_rate should be excluded."""
+    def test_excludes_extreme_outliers(self):
+        """Workstream B5: sensor-glitch-level rate (>5× the legacy 0.02
+        threshold) still excluded. Moderate transients now ADMITTED so the
+        storage term (B1.5) can identify from real rate-of-change data.
+        """
         obs = []
         for i in range(30):
-            obs.append(self._make_obs([1.0, 0.0], sp=22.0, cur=20.0, rate=0.05))
+            obs.append(self._make_obs([1.0, 0.0], sp=22.0, cur=20.0, rate=0.15))
         result = weighted_least_squares(
             obs, n_features=2, min_observations=20,
             feature_order=_test_feature_order(0),
             model_inputs=_test_model_inputs(0),
         )
-        assert result is None  # all excluded
+        assert result is None  # extreme outliers excluded
 
     def test_returns_none_if_insufficient(self):
         obs = [self._make_obs([1.0, 0.0], sp=22.0, cur=20.0) for _ in range(5)]
