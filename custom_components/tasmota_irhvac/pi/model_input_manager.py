@@ -175,6 +175,19 @@ class ModelInputManager:
         self.outdoor_delta_tau: float = 0.0
         self._outdoor_delta_filtered: float | None = None
 
+        # Workstream B3: cadence-derived EMA on room_rate (dT/dt).
+        # Differentiation (T1-T0)/dt amplifies sensor noise; a light EMA on
+        # the differentiated signal recovers SNR. NOT a plant-dynamics lag —
+        # the room is already the integrator, lag from physics lives upstream.
+        # τ = 2× production tick cadence; with ~3-min cadence τ ≈ 6 min:
+        # long enough to attenuate one-sample noise spikes, short enough not
+        # to smear 20-min thermal events. Different deployment cadences scale.
+        # NOT auto-τ via BIC sweep — BIC on a derivative of an integrator
+        # is ill-posed (degenerate transfer-function search).
+        self.room_rate_filter_tau_s: float = 360.0  # 6 min default
+        self._room_rate_filtered: float | None = None
+        self._room_rate_last_update_t: float | None = None
+
     @property
     def model_inputs(self) -> list[dict[str, Any]]:
         """Config dicts for each model input."""
@@ -354,9 +367,12 @@ class ModelInputManager:
         thermal-storage regressor (C·dT/dt). Callers without a meaningful
         room_rate (cold-start, FF-only fallback) pass the default 0.0 —
         equivalent to "no storage observation this tick" which is the right
-        cold-start behavior. B3 layers a cadence-derived EMA on this signal
-        for noise reduction; pre-EMA value is what we accept here, callers
-        compute the filter elsewhere if needed.
+        cold-start behavior.
+
+        Workstream B3: when ``update_room_rate_filter`` has been called this
+        tick and seeded the EMA state, the filtered value replaces the raw
+        ``room_rate`` argument — matching the outdoor_delta filter pattern.
+        Callers that haven't primed the filter still get the raw value.
 
         WLS family-B A3: when ``outdoor_delta_tau > 0`` and the EMA state
         has been seeded by a prior ``update_lag_filters``, the filtered OD
@@ -365,10 +381,28 @@ class ModelInputManager:
         od = outdoor_delta
         if self.outdoor_delta_tau > 0 and self._outdoor_delta_filtered is not None:
             od = self._outdoor_delta_filtered
+        # B3 EMA on room_rate. Apply when wall_time is provided (production
+        # path); callers without wall_time (some tests) get raw passthrough.
+        # State seeds from first call; subsequent updates use dt since last.
+        rr = room_rate
+        if (math.isfinite(room_rate) and wall_time is not None
+                and self.room_rate_filter_tau_s > 0):
+            if self._room_rate_filtered is None or self._room_rate_last_update_t is None:
+                self._room_rate_filtered = room_rate
+            else:
+                dt = wall_time - self._room_rate_last_update_t
+                if dt > 0:
+                    alpha = 1.0 - math.exp(-dt / self.room_rate_filter_tau_s)
+                    self._room_rate_filtered = (
+                        self._room_rate_filtered
+                        + alpha * (room_rate - self._room_rate_filtered)
+                    )
+            self._room_rate_last_update_t = wall_time
+            rr = self._room_rate_filtered
         x: list[float] = [1.0, od]
         for i in range(len(self._model_inputs)):
             x.append(self.filtered[i])
-        x.append(room_rate)
+        x.append(rr)
         sin_h, cos_h = tod_features(wall_time)
         x.append(sin_h)
         x.append(cos_h)
