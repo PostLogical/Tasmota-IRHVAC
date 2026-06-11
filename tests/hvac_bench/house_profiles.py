@@ -324,32 +324,53 @@ QUICK_PROFILES = {k: PROFILES[k] for k in ["drafty_bungalow", "standard_resident
 
 # ── 2R2C profiles (production-calibrated) ─────────────────────────────
 
+# PROFILES_2R2C: legacy entries named after user's deployed rooms.
+# Previously "production-calibrated" from 48-72h of Apr 2026 data; the
+# calibration was flagged as suspect (feedback_living_room_calibration_suspect)
+# and bench-fix v1 (138876f) over-corrected hp_gain to 0.44 / 0.20 — outside
+# the identifiability band per project_bench_profile_methodology.  v3
+# re-derives these from physics-based assumptions about the rooms
+# (instead of 48h of suspect data) using the same Vallianos+physics
+# methodology as the lit-archetype set.
 PROFILES_2R2C = {
     "living_room": HouseProfile2R2C(
-        name="Living Room (calibrated)",
-        tau_env=48,        # lit-physics: 80m³, 0.5 ACH + 20m² single-pane (windows dominate)
-        tau_couple=30,
-        mass_ratio=8,
-        hp_gain=0.44,      # lit-physics: AOU24 7kW on small zone, well-sized
-        tau_oe=282,        # lit-physics: R-10 walls × C_wall (mass_ratio=8)
+        name="Living Room (small leaky sunroom archetype)",
+        # 80m³, 1.0 ACH (drafty 100yo single-pane sunroom) + 12m² R-2
+        # windows + ~8 W/K misc → UA_oa_air ≈ 69 W/K, τ_env = 96.5kJ/K/69 = 23 min
+        tau_env=23,
+        # B-M TiTm middle; τ_couple × mass_ratio = 150 ≈ Vallianos τ_m P10
+        tau_couple=50,
+        # mass_ratio 3 = Vallianos P10 (100yo timber + plaster, no masonry)
+        mass_ratio=3,
+        # AOU24 7kW oversized for 80m³: max dT/dt=4.4 K/min; wide prop
+        # band 22°C (real operation rarely saturates on small oversized
+        # HP) → hp_gain = 0.20.  g·τ_env = 4.6 ✓ in [4, 10] band.
+        hp_gain=0.20,
+        # Vallianos τ_e P5 region (small old leaky house, fastest 5%)
+        tau_oe=700,
         description="100yo house, single-pane sunroom exposure, mini-split head. "
-                    "Calibrated from 48h production data (Apr 2026). "
-                    "mass_ratio reduced from 20→8 per Bacher & Madsen (C_s/C_i ≈ 5-10). "
-                    "Design: 66°F at -15°F outdoor (marginal).",
+                    "v3: lit-physics derivation replaces 48h-of-suspect-data "
+                    "calibration (feedback_living_room_calibration_suspect.md). "
+                    "Vallianos P5-P10 envelope, g·τ_env=4.6 → β_od ≈ -0.22.",
     ),
     "bunkroom": HouseProfile2R2C(
-        name="Bunkroom (calibrated)",
-        tau_env=86,        # lit-physics: 60m³, 0.5 ACH (smaller zone than LR, no big windows)
-        tau_couple=20,
-        mass_ratio=8,
-        hp_gain=0.20,      # lit-physics: AOU36 zone share ~2.6 kW
-        tau_oe=282,        # lit-physics: R-10 walls × C_wall (mass_ratio=8)
-        description="100yo house, smaller zone, no direct solar. "
-                    "Calibrated from 72h production data (Apr 2026). "
-                    "mass_ratio reduced from 30→8 per Bacher & Madsen (C_s/C_i ≈ 5-10). "
-                    "hp_gain 0.02→0.025: g×τ=4.25 (comparable to LR 4.0), "
-                    "sp=28.9°C at -15°C outdoor (modestly undersized). "
-                    "tau_env likely over-estimated — April data lacks cold-weather signal.",
+        name="Bunkroom (small interior room archetype)",
+        # 60m³, 0.5 ACH (less leaky than LR, no big windows) + 2m² R-3
+        # windows + ~5 W/K misc → UA_oa_air ≈ 19 W/K, τ_env = 72.4kJ/K/19 = 63 min
+        tau_env=63,
+        # τ_couple × mass_ratio = 240 min, ≈ Vallianos τ_m P10-P15
+        tau_couple=60,
+        # mass_ratio 4 = Vallianos P10-P15 (interior room, more plaster)
+        mass_ratio=4,
+        # AOU36 multi-split per-head ~2.6 kW on 60m³: max dT/dt=2.16
+        # K/min; prop band 22°C → hp_gain=0.10.  g·τ_env=6.3 ✓ in band.
+        hp_gain=0.10,
+        # Vallianos τ_e P10 region (slightly slower than LR — less window/wall area)
+        tau_oe=800,
+        description="100yo house, smaller interior zone, no direct solar. "
+                    "v3: lit-physics derivation replaces 72h-of-suspect-data "
+                    "calibration.  Vallianos P10 envelope, g·τ_env=6.3 → "
+                    "β_od ≈ -0.16.",
     ),
     # dining_room: NOT calibrated — only 41 active heating ticks in Apr data.
     # HP barely ran (solar/stove heated the zone). Needs winter data.
@@ -409,29 +430,32 @@ QUICK_PROFILES_2R2C = {
 # the rated-conditions profiles above; the capacity curve scales hp_gain
 # down as outdoor temp drops, so winter scenarios saturate more.  These are
 # opt-in — existing tests using the non-capacity profiles are unchanged.
+# Capacity / Fujitsu variants: same envelope params as the parent,
+# different HP capacity curve.  Parent-reference pattern so the envelope
+# values track any future updates to living_room / bunkroom.
 PROFILES_2R2C["living_room_capacity"] = HouseProfile2R2C(
-    name="Living Room (calibrated, capacity curve)",
-    tau_env=48,        # lit-physics: matches living_room
-    tau_couple=30,
-    mass_ratio=8,
-    hp_gain=0.44,
-    tau_oe=282,
-    description="living_room with STANDARD_HP_CAPACITY for cold-snap realism. "
-                "Use when the test cares about HP saturation/Tobit-style "
-                "censoring, not coefficient convergence under fixed gain.",
+    name="Living Room with STANDARD_HP_CAPACITY",
+    tau_env=PROFILES_2R2C["living_room"].tau_env,
+    tau_couple=PROFILES_2R2C["living_room"].tau_couple,
+    mass_ratio=PROFILES_2R2C["living_room"].mass_ratio,
+    hp_gain=PROFILES_2R2C["living_room"].hp_gain,
+    tau_oe=PROFILES_2R2C["living_room"].tau_oe,
+    description="living_room envelope with STANDARD_HP_CAPACITY for cold-snap "
+                "realism.  Use when the test cares about HP saturation/Tobit-"
+                "style censoring, not coefficient convergence under fixed gain.",
     hp_capacity=STANDARD_HP_CAPACITY,
 )
 
 PROFILES_2R2C["bunkroom_capacity"] = HouseProfile2R2C(
-    name="Bunkroom (calibrated, capacity curve)",
-    tau_env=86,        # lit-physics: matches bunkroom
-    tau_couple=20,
-    mass_ratio=8,
-    hp_gain=0.20,
-    tau_oe=282,
-    description="bunkroom with STANDARD_HP_CAPACITY for cold-snap realism. "
-                "Already 'modestly undersized' at -15°C per calibration; "
-                "with capacity curve, deep cold makes HP effectively zero.",
+    name="Bunkroom with STANDARD_HP_CAPACITY",
+    tau_env=PROFILES_2R2C["bunkroom"].tau_env,
+    tau_couple=PROFILES_2R2C["bunkroom"].tau_couple,
+    mass_ratio=PROFILES_2R2C["bunkroom"].mass_ratio,
+    hp_gain=PROFILES_2R2C["bunkroom"].hp_gain,
+    tau_oe=PROFILES_2R2C["bunkroom"].tau_oe,
+    description="bunkroom envelope with STANDARD_HP_CAPACITY for cold-snap "
+                "realism.  With capacity curve, deep cold makes HP effectively "
+                "zero.",
     hp_capacity=STANDARD_HP_CAPACITY,
 )
 
@@ -439,34 +463,31 @@ PROFILES_2R2C["bunkroom_capacity"] = HouseProfile2R2C(
 # capacity holds 50% at -26°C design and runs down to -32°C cutout, instead
 # of the cliff-at-design behavior of STANDARD_HP_CAPACITY.
 PROFILES_2R2C["living_room_fujitsu"] = HouseProfile2R2C(
-    name="Living Room (calibrated, AOU24RLXFWH capacity)",
-    tau_env=48,        # lit-physics: matches living_room
-    tau_couple=30,
-    mass_ratio=8,
-    hp_gain=0.44,
-    tau_oe=282,
-    description="living_room with FUJITSU_HYPERHEAT_CAPACITY = AOU24RLXFWH "
-                "single-zone outdoor (the LR deployed unit per user_profile.md). "
-                "Linear capacity from 1.00 at +8.3°C rated to 0.54 at -26°C "
-                "cutoff (extrapolated from D&T-manual table). Use this for "
-                "tests that need realistic capacity derating in cold weather.",
+    name="Living Room with AOU24RLXFWH capacity",
+    tau_env=PROFILES_2R2C["living_room"].tau_env,
+    tau_couple=PROFILES_2R2C["living_room"].tau_couple,
+    mass_ratio=PROFILES_2R2C["living_room"].mass_ratio,
+    hp_gain=PROFILES_2R2C["living_room"].hp_gain,
+    tau_oe=PROFILES_2R2C["living_room"].tau_oe,
+    description="living_room envelope with FUJITSU_HYPERHEAT_CAPACITY = "
+                "AOU24RLXFWH single-zone (the LR deployed unit per "
+                "user_profile.md).  Linear capacity 1.00 at +8.3°C → 0.54 at "
+                "-26°C cutoff.  Use for tests that need realistic capacity "
+                "derating in cold weather.",
     hp_capacity=FUJITSU_HYPERHEAT_CAPACITY,
 )
 
 PROFILES_2R2C["bunkroom_fujitsu"] = HouseProfile2R2C(
-    name="Bunkroom (calibrated, AOU36RLXFZH multi-split capacity)",
-    tau_env=86,        # lit-physics: matches bunkroom
-    tau_couple=20,
-    mass_ratio=8,
-    hp_gain=0.20,
-    tau_oe=282,
-    description="bunkroom with FUJITSU_AOU36RLXFZH_CAPACITY = AOU36RLXFZH "
-                "4-zone-capable multi-split (the DR/BR/NU deployed unit per "
-                "user_profile.md). Wide flat top down to ~+5°F then cliff "
-                "drop; modeled by linear fit prioritizing cold-end accuracy "
-                "(1.00 at +8.3°C → 0.53 at -26°C cutoff). Note: at the "
-                "user's 36 kBtu head load, the AOU36 is at full nameplate "
-                "in mild weather but derates faster than a single-zone unit.",
+    name="Bunkroom with AOU36RLXFZH multi-split capacity",
+    tau_env=PROFILES_2R2C["bunkroom"].tau_env,
+    tau_couple=PROFILES_2R2C["bunkroom"].tau_couple,
+    mass_ratio=PROFILES_2R2C["bunkroom"].mass_ratio,
+    hp_gain=PROFILES_2R2C["bunkroom"].hp_gain,
+    tau_oe=PROFILES_2R2C["bunkroom"].tau_oe,
+    description="bunkroom envelope with FUJITSU_AOU36RLXFZH_CAPACITY = "
+                "AOU36RLXFZH 4-zone multi-split (the DR/BR/NU deployed unit "
+                "per user_profile.md).  Wide flat top down to ~+5°F then "
+                "cliff drop; linear fit prioritizes cold-end accuracy.",
     hp_capacity=FUJITSU_AOU36RLXFZH_CAPACITY,
 )
 
