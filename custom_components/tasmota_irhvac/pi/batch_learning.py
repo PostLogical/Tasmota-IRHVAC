@@ -2563,14 +2563,20 @@ def weighted_least_squares(
     for o in base_eligible:
         assert o.hp_setpoint is not None
         y_base.append(o.hp_setpoint - o.current_c)
-    # Workstream B6: uniform weights. The old 1/(1+(rate/thr)²) weighting
-    # downweighted transient observations — exactly the observations β_storage
-    # needs to identify. With B1.5's storage column absorbing the rate-of-
-    # change signal, transients are no longer confounders; uniform weighting
-    # respects them as full information. Outlier rejection (B5) still gates
-    # admission. Per Skogestad/Ljung Sys ID: weighting should reflect
-    # measurement noise, not signal magnitude.
-    w_base = [1.0] * m_base
+    # Workstream B6 (reverted in B7 review): rate-proxy weighting retained.
+    # Original B6 intent: with room_rate as a regressor (B1.5), transients
+    # are no longer confounders, so equal weight is correct.
+    # Why reverted: the rate-proxy weighting was implicitly a noise model.
+    # Finite-difference dT/dt amplifies sensor noise (σ_rate ≈ √2·σ_sensor/Δt),
+    # so high-|rate| observations have higher measurement noise contribution.
+    # The 1/(1+(rate/thr)²) form is a noise-proxy weight under that noise
+    # model — closer to inverse-variance GLS than uniform OLS. Removing it
+    # admitted noisier observations at equal weight, degrading β std errors
+    # which propagated to greybox / κ-gate / β-bound failures.
+    # Follow-on: a principled heteroscedastic weight (σ_obs estimated from
+    # finite-difference variance) would be cleaner than this proxy — flag
+    # as future_work after net-positive B is locked in.
+    w_base = [1.0 / (1.0 + (o.room_rate / room_rate_threshold) ** 2) for o in base_eligible]
 
     # Workstream B1.5: include room_rate as a state-derived base regressor
     # when feature_order requests it. Theory: heat-balance ODE rearranged for
