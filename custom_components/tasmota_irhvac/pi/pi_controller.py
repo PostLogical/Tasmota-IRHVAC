@@ -1032,6 +1032,14 @@ class PIController:
         # Room temperature rate of change tracking (°C/min)
         self._room_temp_history: list[tuple[float, float]] = []  # [(monotonic_time, temp_c), ...]
         self._room_temp_rate: float = 0.0  # °C/min, updated each tick
+        # Workstream B: upstream WLS-buffer admission gate. Observations with
+        # |room_rate| above this threshold are rejected before buffer admission.
+        # Pre-B value 0.02 = equilibrium-only admission. Now relaxed to 0.10
+        # (5× pre-B) so transients enter the buffer — required for B1.5's
+        # storage term to have observations with meaningful dT/dt variation.
+        # Without this relaxation, B5's fit-time filter relaxation was a no-op
+        # because the buffer itself was pre-filtered.
+        self._wls_admission_rate_threshold: float = 0.10
 
         # ── Tick-first contract state ───────────────────────────────
         # Per-tick context populated during tick(); read by _build_tick_output().
@@ -7324,13 +7332,17 @@ class PIController:
                 upstream_rej = obs_clamped_reason
             elif not hp_observation_usable:
                 upstream_rej = "hp_uncertain"
-            elif not (abs(self._room_temp_rate) < 0.02):
-                # Equilibrium-only admission: don't spend buffer capacity on
-                # transient observations the batch WLS won't regress anyway
-                # (|room_rate| < 0.02 matches the WLS eligibility threshold).
-                # With the enlarged buffer this lets it hold a much longer
-                # window of usable near-equilibrium obs (variance reduction
-                # over more diurnal cycles → β_solar converges).
+            elif not (abs(self._room_temp_rate) < self._wls_admission_rate_threshold):
+                # Upstream buffer admission gate on |room_rate|. Pre-B: hardcoded
+                # 0.02 (equilibrium-only) — matched the WLS fit-time filter, so
+                # transient observations were rejected upstream to save buffer
+                # capacity for diurnal-cycle variance reduction.
+                # Workstream B context: with room_rate as a regressor (B1.5),
+                # transients ARE the signal β_storage needs to identify. This
+                # gate must be relaxed (or removed) for B's storage term to do
+                # what it was designed for. Threshold now driven by
+                # ``self._wls_admission_rate_threshold`` (default 0.02 = pre-B);
+                # study sweeps and Workstream B integration set it higher.
                 upstream_rej = "non_equilibrium"
             else:
                 active_buffer = self._observation_buffer_heat if is_heating else self._observation_buffer_cool
