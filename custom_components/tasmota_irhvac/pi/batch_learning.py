@@ -2513,6 +2513,13 @@ def weighted_least_squares(
     frozen_features: set[int] | None = None,
     detect_lag: bool = True,
     outdoor_delta_prior_tau: float | None = None,
+    admission_outlier_multiplier: float = 5.0,
+    use_uniform_weights: bool = True,  # B6: uniform weights re-enabled now
+    # that the upstream gate (pi_controller.py:7327) is relaxed to admit
+    # transient observations. Rate-proxy weights downweighted the very
+    # observations B1.5's storage term needs — counterproductive with the
+    # relaxed gate. Heteroscedastic GLS would be cleaner; uniform is a
+    # pragmatic interim until the noise model is built.
 ) -> BatchResult | None:
     """Run weighted least squares on physical observations.
 
@@ -2531,13 +2538,12 @@ def weighted_least_squares(
     Returns None if insufficient eligible observations.
     """
     # ── Phase 1: Filter & classify ──────────────────────────────────
-    # Workstream B5: relax the equilibrium-only admission filter (was
-    # |room_rate| < 0.02). With room_rate now a regressor (B1.5), the
-    # transient observations β_storage needs to identify are no longer
-    # confounders — they're the signal. Replace with an extreme-outlier
-    # rejection at 5× the old threshold to catch sensor glitches without
-    # excluding legitimate transients. HP-uncertainty filter stays.
-    _outlier_room_rate = max(room_rate_threshold * 5.0, 0.1)
+    # Workstream B5: admission filter parameterized via admission_outlier_multiplier.
+    # default 5.0 → admit observations with |room_rate| < 5×room_rate_threshold
+    # (e.g., 0.10 for the default threshold). Pass multiplier=1.0 to recover
+    # the pre-B equilibrium-only filter (|room_rate| < threshold). Removed the
+    # 0.1 floor from initial B5 — study sweep needs to vary this knob freely.
+    _outlier_room_rate = room_rate_threshold * admission_outlier_multiplier
     eligible = [
         o for o in observations
         if not o.clamped
@@ -2563,20 +2569,20 @@ def weighted_least_squares(
     for o in base_eligible:
         assert o.hp_setpoint is not None
         y_base.append(o.hp_setpoint - o.current_c)
-    # Workstream B6 (reverted in B7 review): rate-proxy weighting retained.
-    # Original B6 intent: with room_rate as a regressor (B1.5), transients
-    # are no longer confounders, so equal weight is correct.
-    # Why reverted: the rate-proxy weighting was implicitly a noise model.
-    # Finite-difference dT/dt amplifies sensor noise (σ_rate ≈ √2·σ_sensor/Δt),
-    # so high-|rate| observations have higher measurement noise contribution.
-    # The 1/(1+(rate/thr)²) form is a noise-proxy weight under that noise
-    # model — closer to inverse-variance GLS than uniform OLS. Removing it
-    # admitted noisier observations at equal weight, degrading β std errors
-    # which propagated to greybox / κ-gate / β-bound failures.
-    # Follow-on: a principled heteroscedastic weight (σ_obs estimated from
-    # finite-difference variance) would be cleaner than this proxy — flag
-    # as future_work after net-positive B is locked in.
-    w_base = [1.0 / (1.0 + (o.room_rate / room_rate_threshold) ** 2) for o in base_eligible]
+    # Workstream B6: weighting parameterized via use_uniform_weights.
+    # Default False: rate-proxy weighting w = 1/(1+(rate/threshold)²) — acts as
+    # an implicit noise-proxy weight (finite-difference dT/dt amplifies sensor
+    # noise as σ_rate ≈ √2·σ_sensor/Δt, so high-|rate| observations carry more
+    # measurement noise).
+    # use_uniform_weights=True: equal weight w=1.0. Initial B6 intent — with
+    # room_rate as a regressor (B1.5), transients aren't confounders. Reverted
+    # after B7 review showed this admitted noisier observations equally,
+    # degrading β std errors → propagated to greybox / κ-gate failures.
+    # Study sweep uses this knob to compare side-by-side.
+    if use_uniform_weights:
+        w_base = [1.0] * m_base
+    else:
+        w_base = [1.0 / (1.0 + (o.room_rate / room_rate_threshold) ** 2) for o in base_eligible]
 
     # Workstream B1.5: include room_rate as a state-derived base regressor
     # when feature_order requests it. Theory: heat-balance ODE rearranged for
