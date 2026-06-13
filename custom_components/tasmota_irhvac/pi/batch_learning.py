@@ -497,6 +497,11 @@ def build_feature_vector_from_raw(
       When ``filtered_overrides["outdoor_delta"]`` is provided, the filtered
       value replaces the raw computation (WLS family-B restructure, A1 —
       outdoor_delta auto-τ pre-filtering, Ljung Sys ID §14).
+    - "outdoor_delta_lagged": orthogonal-parameterization high-pass column
+      ``T_out_raw − EMA(T_out, τ_A)``, populated by WLS post-A1 via
+      ``filtered_overrides["outdoor_delta_lagged"]`` (Workstream C v2). When
+      absent, defaults to 0.0 — the variance-0 column produces a ridge-only
+      β ≈ 0 so feature_order may include it without WLS having computed it.
     - model inputs: raw_readings[entity_id], with delta_from_room adjustment
       if configured (entity_temp_c - current_c).  raw_readings stores °C
       absolute temps; the delta is computed here at batch time.
@@ -515,9 +520,15 @@ def build_feature_vector_from_raw(
     od_raw = obs.outdoor_temp_c - obs.regressor_reference
     od_override: float | None = None
     rr_override: float | None = None
+    od_lagged_override: float | None = None
     if filtered_overrides is not None:
         od_override = filtered_overrides.get("outdoor_delta")
         rr_override = filtered_overrides.get("room_rate")
+        # C-v2 orthogonal-lagged column: high-pass of raw outdoor temp at
+        # A1's τ. Populated by WLS post-A1 (after τ_A is determined); when
+        # absent (e.g. A1 didn't run, or feature_order doesn't include it)
+        # this defaults to 0.0 — variance-0 column → ridge-only β ≈ 0.
+        od_lagged_override = filtered_overrides.get("outdoor_delta_lagged")
     # B1: room_rate as a regressor. Captures thermal storage (C·dT/dt) so the
     # integral wind-up during transients doesn't get baked into outdoor_delta β.
     # See [[lively-greeting-lightning]] Workstream B + future_work #152.
@@ -525,6 +536,9 @@ def build_feature_vector_from_raw(
         "intercept": 1.0,
         "outdoor_delta": od_override if od_override is not None else od_raw,
         "room_rate": rr_override if rr_override is not None else obs.room_rate,
+        "outdoor_delta_lagged": (
+            od_lagged_override if od_lagged_override is not None else 0.0
+        ),
     }
 
     for m_input in model_inputs:
@@ -2592,6 +2606,15 @@ def weighted_least_squares(
     # Identifiability requires sufficient variation in dT/dt; the equilibrium
     # admission filter at line 2524 must be relaxed (B5) for this to identify.
     _include_room_rate = bool(feature_order) and "room_rate" in feature_order
+    # Workstream C v2 (orthogonal-lagged column): when present in feature_order,
+    # WLS constructs a high-pass T_out column ``T_out − EMA(T_out, τ_A)``
+    # after A1's τ is selected, appends it to the base regressors, and
+    # re-solves. By construction it's uncorrelated with A1's low-passed
+    # outdoor_delta column — addresses the W2/W1 collinearity blow-up that
+    # destabilized β_outdoor in the prior session's 12-cell sweep.
+    _include_od_lagged = (
+        bool(feature_order) and "outdoor_delta_lagged" in feature_order
+    )
     if _include_room_rate:
         # B3-batch: retrospective EMA on the differentiated room_rate signal
         # (cadence-derived τ for noise reduction; see _DTDT_FILTER_TAU_S).
@@ -2801,6 +2824,102 @@ def weighted_least_squares(
                 if filtered_od[k] is not None:
                     X_base[k][1] = float(filtered_od[k])
 
+        # ── Workstream C v2: orthogonal-lagged outdoor_delta column ────
+        # Construct T_out_raw − EMA(T_out_raw, τ_A) and append as the
+        # next base regressor. By construction this is the high-frequency
+        # component of raw outdoor temp at A1's τ: A1's column low-passes
+        # at τ_A (capturing the slow wall-mediated path), this column IS
+        # the residual high-frequency content (capturing the direct
+        # air-node response). The two are uncorrelated by spectral
+        # construction, avoiding the W2/W1 collinearity blow-up that
+        # destabilized β_outdoor on 11 of 12 cells in the prior session.
+        # Plumbing option (a) from the redesign brief: A1's τ search runs
+        # FIRST (above), then the lagged column is constructed and base
+        # is re-solved with the wider design.
+        if _include_od_lagged:
+            T_out_raw: list[float | None] = [
+                o.outdoor_temp_c for o in base_eligible
+            ]
+            if od_tau_applied > 0:
+                T_out_filtered = _apply_ema_to_values(
+                    T_out_raw, wall_times_od, od_tau_applied,
+                )
+                lagged_col: list[float | None] = [
+                    (T_out_raw[k] - T_out_filtered[k])
+                    if T_out_raw[k] is not None
+                    and T_out_filtered[k] is not None
+                    else None
+                    for k in range(m_base)
+                ]
+            else:
+                # τ_A unavailable (A1 disabled). Lagged column has no
+                # meaning — store zeros so the feature_order slot is
+                # filled and β converges to ~0 via ridge.
+                lagged_col = [0.0] * m_base
+            _filtered_cache["outdoor_delta_lagged"] = lagged_col
+
+            # Append the lagged column to X_base. None entries become 0.0
+            # for the base solve (rows kept eligible by the outdoor_delta
+            # column above will have valid T_out; the None guard is for
+            # safety).
+            for k in range(m_base):
+                v = lagged_col[k]
+                X_base[k].append(float(v) if v is not None else 0.0)
+            n_base += 1
+            col_lag = [X_base[k][n_base - 1] for k in range(m_base)]
+            mean_lag = sum(col_lag) / m_base
+            var_lag = sum((c - mean_lag) ** 2 for c in col_lag) / m_base
+            col_scales_base.append(
+                math.sqrt(var_lag) if var_lag > 1e-12 else 1.0
+            )
+
+            # Re-solve the base regression with the wider design. The
+            # joint and FWL solvers downstream consume ctx.beta_base /
+            # ctx.XtWX_base, so both must reflect the lagged column.
+            if _NUMPY_AVAILABLE:
+                Xb = np.asarray(X_base, dtype=float)
+                cs = np.asarray(col_scales_base, dtype=float)
+                wb = np.asarray(w_base, dtype=float)
+                yb = np.asarray(y_base, dtype=float)
+                Xb_norm = Xb / cs
+                Xbw = Xb_norm * wb[:, None]
+                XtWX_arr = Xb_norm.T @ Xbw
+                XtWy_arr = Xb_norm.T @ (wb * yb)
+                np.fill_diagonal(XtWX_arr, np.diag(XtWX_arr) + ridge)
+                XtWX_base = XtWX_arr.tolist()
+                XtWy_base = XtWy_arr.tolist()
+            else:
+                XtWX_base = [[0.0] * n_base for _ in range(n_base)]
+                XtWy_base = [0.0] * n_base
+                for k in range(m_base):
+                    for i in range(n_base):
+                        xi = X_base[k][i] / col_scales_base[i]
+                        XtWy_base[i] += xi * w_base[k] * y_base[k]
+                        for j in range(n_base):
+                            xj = X_base[k][j] / col_scales_base[j]
+                            XtWX_base[i][j] += xi * w_base[k] * xj
+                for i in range(n_base):
+                    XtWX_base[i][i] += ridge
+
+            beta_base_norm = _solve_symmetric(
+                XtWX_base, XtWy_base, n_base,
+            )
+            if beta_base_norm is None:
+                return None
+            beta_base = [
+                beta_base_norm[i] / col_scales_base[i]
+                for i in range(n_base)
+            ]
+
+        # C-v2: pass the lagged column as an additional partialling
+        # feature to each model_input τ search so they see the same
+        # partialled base as the downstream joint solve.  Kept outside
+        # the loop so all model_inputs share the same partialling base —
+        # preserves the orthogonality argument for v2.
+        _od_lagged_additional: list[list[float | None]] | None = None
+        if _include_od_lagged:
+            _od_lagged_additional = [_filtered_cache["outdoor_delta_lagged"]]
+
         # ── Model input τ searches (using lagged outdoor_delta if accepted) ──
         for m_input in m_inputs:
             entity_id = m_input.get("entity_id", "")
@@ -2816,6 +2935,7 @@ def weighted_least_squares(
                 base_X=X_base,
                 tod_cols=_tod_cols,
                 input_role=m_input.get("input_role"),
+                additional_features=_od_lagged_additional,
             )
 
             if tau_result is not None:
@@ -2895,8 +3015,9 @@ def weighted_least_squares(
     # sequential approximation is hiding an order-dependence that
     # warrants attention.  DIAGNOSTIC ONLY — we don't apply the re-pass
     # τ (the plan's escalation path is joint N-D optimization via
-    # scipy.optimize.minimize, out of scope here).  Empirical logging
-    # tells us how often the re-pass would matter.
+    # scipy.optimize.minimize, out of scope here; see future_work prompt
+    # for the open scope).  Empirical logging tells us how often the
+    # re-pass would matter.
     if detect_lag and od_tau_applied > 0 and m_inputs and _filtered_cache:
         additional_cols: list[list[float | None]] = []
         for feat_idx, m_input in enumerate(m_inputs):
@@ -2915,6 +3036,11 @@ def weighted_least_squares(
                     for v, o in zip(col_vals, base_eligible)
                 ]
             additional_cols.append(col_vals)
+        # C-v2: also partial out the orthogonal-lagged column so the
+        # re-pass diagnostic sees the same partialled base as the
+        # downstream joint solve.
+        if _include_od_lagged and "outdoor_delta_lagged" in _filtered_cache:
+            additional_cols.append(_filtered_cache["outdoor_delta_lagged"])
 
         if additional_cols:
             # Reset X_base[:, 1] to raw OD for the re-pass so the τ search
