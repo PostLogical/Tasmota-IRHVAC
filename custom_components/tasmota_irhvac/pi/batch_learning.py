@@ -514,16 +514,30 @@ def build_feature_vector_from_raw(
 
     od_raw = obs.outdoor_temp_c - obs.regressor_reference
     od_override: float | None = None
+    odl_override: float | None = None
     rr_override: float | None = None
     if filtered_overrides is not None:
         od_override = filtered_overrides.get("outdoor_delta")
+        odl_override = filtered_overrides.get("outdoor_delta_lagged")
         rr_override = filtered_overrides.get("room_rate")
     # B1: room_rate as a regressor. Captures thermal storage (C·dT/dt) so the
     # integral wind-up during transients doesn't get baked into outdoor_delta β.
     # See [[lively-greeting-lightning]] Workstream B + future_work #152.
+    #
+    # Workstream C: outdoor_delta_lagged is the wall-mediated lagged
+    # version of outdoor_delta. Online value comes from filtered_overrides
+    # (set by the batch WLS retrospective filter or, for production, by
+    # the controller's smoothed-τ-prior path — TODO: wire through
+    # pi_controller._inputs.outdoor_delta_lagged_tau analogous to
+    # outdoor_delta_tau before production rollout). Fallback to raw OD
+    # when no override is provided — degenerates the column to a
+    # duplicate of outdoor_delta but doesn't crash.
     features: dict[str, float] = {
         "intercept": 1.0,
         "outdoor_delta": od_override if od_override is not None else od_raw,
+        "outdoor_delta_lagged": (
+            odl_override if odl_override is not None else od_raw
+        ),
         "room_rate": rr_override if rr_override is not None else obs.room_rate,
     }
 
@@ -607,6 +621,12 @@ _TAU_SEARCH_MAX_BY_ROLE: dict[str, float] = {
                               #       exogenous regressors (WLS family-B
                               #       restructure A1; Forssell-Ljung diurnal
                               #       identifiability limit).
+    "outdoor_delta_lagged": 39600.0,  # 11h — Workstream C wall-mediated lagged
+                              #       outdoor_delta regressor. Same identifiability
+                              #       ceiling. Physically motivated optimum is
+                              #       τ_m = τ_couple × mass_ratio (200–960 min
+                              #       across bench profiles per Phase 1B
+                              #       characterization 2026-06-12).
 }
 
 # Optimum lands within this fraction of either rail → flag as
@@ -639,6 +659,15 @@ _DTDT_FILTER_TAU_S = 360.0
 # the smoothed prior from earlier batches first; this cold-start only
 # fires when no prior exists.  See [[feedback_rails_are_diagnosis]].
 _OUTDOOR_DELTA_COLD_START_TAU_S = 14400.0  # 4 hours
+
+# Cold-start τ for outdoor_delta_lagged (Workstream C). Used on the first
+# batch when no smoothed prior exists. 6h sits above the cold-start for
+# outdoor_delta (4h) so the two columns aren't initially collinear; the
+# actual data-driven τ is picked up by the auto-τ search and refined
+# across batches via the smoothed prior (mirrors outdoor_delta's plumbing
+# in pi_controller). Phase 1B characterization shows τ_m ranges 200–960 min
+# across bench profiles, so 6h is in the middle of that band.
+_OUTDOOR_DELTA_LAGGED_COLD_START_TAU_S = 21600.0  # 6 hours
 
 # Acceptance is via BIC test (Schwarz, 1978): accept τ if
 # n·log(RSS_0/RSS_τ) > log(n), i.e. ΔBIC < 0 for one extra parameter.
@@ -2513,6 +2542,8 @@ def weighted_least_squares(
     frozen_features: set[int] | None = None,
     detect_lag: bool = True,
     outdoor_delta_prior_tau: float | None = None,
+    outdoor_delta_lagged_prior_tau: float | None = None,
+    outdoor_delta_lagged_tau_m_s: float | None = None,
     admission_outlier_multiplier: float = 5.0,
     use_uniform_weights: bool = True,  # B6: uniform weights re-enabled now
     # that the upstream gate (pi_controller.py:7327) is relaxed to admit
@@ -2592,42 +2623,130 @@ def weighted_least_squares(
     # Identifiability requires sufficient variation in dT/dt; the equilibrium
     # admission filter at line 2524 must be relaxed (B5) for this to identify.
     _include_room_rate = bool(feature_order) and "room_rate" in feature_order
+    # Workstream C: include outdoor_delta_lagged as an additional base
+    # regressor when requested. EMA(outdoor_delta, τ) where τ is initially
+    # the smoothed prior (if available) or a cold-start; the auto-τ block
+    # below refines τ data-driven (W2 design path; Phase 1C confirmed the
+    # auto-τ search finds a stable interior optimum on real data).
+    _include_outdoor_delta_lagged = (
+        bool(feature_order) and "outdoor_delta_lagged" in feature_order
+    )
+    # Workstream C activation gate: if the caller provides a τ_m value
+    # exceeding the Forssell-Ljung 11h diurnal identifiability ceiling
+    # (39600 s), the wall lag for this profile cannot be identified from
+    # daily-forced data. Activating C in that regime degrades β_outdoor
+    # rather than helping (validated on heavy_masonry τ_m=15h and
+    # well_insulated τ_m=16h in Phase 3 testing 2026-06-12). Skip the
+    # lagged column for slow buildings. When τ_m is unknown (None), we
+    # default to enabled — production rooms (living_room τ_m=200,
+    # bunkroom τ_m=240) are well below the ceiling per Phase 1B.
+    _OD_LAGGED_TAU_M_CEILING_S = 39600.0  # 11h identifiability limit
+    _outdoor_delta_lagged_gated_by_tau_m = False
+    if (
+        _include_outdoor_delta_lagged
+        and outdoor_delta_lagged_tau_m_s is not None
+        and outdoor_delta_lagged_tau_m_s > _OD_LAGGED_TAU_M_CEILING_S
+    ):
+        _LOGGER.info(
+            "Workstream C: outdoor_delta_lagged activation gate — "
+            "profile τ_m=%.0fs (%.1fh) exceeds %.0fh ceiling; skipping "
+            "lagged column for this batch.",
+            outdoor_delta_lagged_tau_m_s,
+            outdoor_delta_lagged_tau_m_s / 3600,
+            _OD_LAGGED_TAU_M_CEILING_S / 3600,
+        )
+        _include_outdoor_delta_lagged = False
+        _outdoor_delta_lagged_gated_by_tau_m = True
+        # detected_tau_diagnostics doesn't exist yet at this point in
+        # the function (initialized later inside the detect_lag block).
+        # The sentinel diagnostic is written below where the dict is in
+        # scope — see ``_outdoor_delta_lagged_gated_by_tau_m`` check.
+    # Common raw OD values (used for the lagged EMA AND for the OD auto-τ
+    # search later).
+    od_raw_values: list[float] = [
+        o.outdoor_temp_c - o.regressor_reference  # type: ignore[operator]
+        for o in base_eligible
+    ]
+    od_wall_times: list[float] = [o.wall_time for o in base_eligible]
+    if _include_outdoor_delta_lagged:
+        odl_tau_initial = (
+            outdoor_delta_lagged_prior_tau
+            if outdoor_delta_lagged_prior_tau is not None
+            and outdoor_delta_lagged_prior_tau > 0
+            else _OUTDOOR_DELTA_LAGGED_COLD_START_TAU_S
+        )
+        odl_filtered_initial = _apply_ema_to_values(
+            od_raw_values, od_wall_times, odl_tau_initial,
+        )
+    else:
+        odl_filtered_initial = None
     if _include_room_rate:
         # B3-batch: retrospective EMA on the differentiated room_rate signal
         # (cadence-derived τ for noise reduction; see _DTDT_FILTER_TAU_S).
-        # Mirrors what the online path does inside build_feature_vector so
-        # batch and online see consistent room_rate values.
         rr_raw = [o.room_rate for o in base_eligible]
         rr_wt = [o.wall_time for o in base_eligible]
         rr_filtered = _apply_ema_to_values(rr_raw, rr_wt, _DTDT_FILTER_TAU_S)
-        X_base = [
-            [
-                1.0,
-                o.outdoor_temp_c - o.regressor_reference,  # type: ignore[operator]
-                rr_filtered[k] if rr_filtered[k] is not None else o.room_rate,
-            ]
-            for k, o in enumerate(base_eligible)
-        ]
-        n_base = 3
-        col_scales_base = [1.0, 1.0, 1.0]
     else:
-        X_base = [
-            [1.0, o.outdoor_temp_c - o.regressor_reference]  # type: ignore[operator]
-            for o in base_eligible
-        ]
-        n_base = 2
-        col_scales_base = [1.0, 1.0]
+        rr_filtered = None
+
+    # Column index map: builds X_base columns in the order
+    # [intercept, outdoor_delta, (outdoor_delta_lagged?), (room_rate?)].
+    # We track each optional column's index so the auto-τ block below can
+    # update it in place without re-deriving positions.
+    _idx_intercept = 0
+    _idx_outdoor_delta = 1
+    _idx_outdoor_delta_lagged = (
+        2 if _include_outdoor_delta_lagged else -1
+    )
+    _idx_room_rate = (
+        (3 if _include_outdoor_delta_lagged else 2)
+        if _include_room_rate else -1
+    )
+    n_base = (
+        2
+        + (1 if _include_outdoor_delta_lagged else 0)
+        + (1 if _include_room_rate else 0)
+    )
+    col_scales_base = [1.0] * n_base
+    X_base = []
+    for k, o in enumerate(base_eligible):
+        row = [1.0, od_raw_values[k]]
+        if _include_outdoor_delta_lagged:
+            v = (
+                odl_filtered_initial[k]
+                if odl_filtered_initial[k] is not None
+                else od_raw_values[k]
+            )
+            row.append(v)
+        if _include_room_rate:
+            v = (
+                rr_filtered[k]  # type: ignore[index]
+                if rr_filtered[k] is not None else o.room_rate  # type: ignore[index]
+            )
+            row.append(v)
+        X_base.append(row)
 
     # Scale outdoor_delta column
-    col_od = [X_base[k][1] for k in range(m_base)]
+    col_od = [X_base[k][_idx_outdoor_delta] for k in range(m_base)]
     mean_od = sum(col_od) / m_base
     var_od = sum((c - mean_od) ** 2 for c in col_od) / m_base
-    col_scales_base[1] = math.sqrt(var_od) if var_od > 1e-12 else 1.0
+    col_scales_base[_idx_outdoor_delta] = (
+        math.sqrt(var_od) if var_od > 1e-12 else 1.0
+    )
+    if _include_outdoor_delta_lagged:
+        col_odl = [X_base[k][_idx_outdoor_delta_lagged] for k in range(m_base)]
+        mean_odl = sum(col_odl) / m_base
+        var_odl = sum((c - mean_odl) ** 2 for c in col_odl) / m_base
+        col_scales_base[_idx_outdoor_delta_lagged] = (
+            math.sqrt(var_odl) if var_odl > 1e-12 else 1.0
+        )
     if _include_room_rate:
-        col_rr = [X_base[k][2] for k in range(m_base)]
+        col_rr = [X_base[k][_idx_room_rate] for k in range(m_base)]
         mean_rr = sum(col_rr) / m_base
         var_rr = sum((c - mean_rr) ** 2 for c in col_rr) / m_base
-        col_scales_base[2] = math.sqrt(var_rr) if var_rr > 1e-12 else 1.0
+        col_scales_base[_idx_room_rate] = (
+            math.sqrt(var_rr) if var_rr > 1e-12 else 1.0
+        )
 
     ridge = 1e-6
     if _NUMPY_AVAILABLE:
@@ -2667,6 +2786,19 @@ def weighted_least_squares(
     # the detected tau for use in the main regression.
     detected_tau: dict[str, float] = {}
     detected_tau_diagnostics: dict[str, LagTauDiagnostic] = {}
+    # Workstream C: record the activation-gate sentinel now that the dict
+    # is in scope. Lets downstream consumers distinguish "WLS doesn't know
+    # about outdoor_delta_lagged" (pre-C codebase) from "WLS intentionally
+    # gated it" (post-C with τ_m above ceiling).
+    if _outdoor_delta_lagged_gated_by_tau_m:
+        detected_tau_diagnostics["outdoor_delta_lagged"] = LagTauDiagnostic(
+            tau=0.0, tau_opt_raw=0.0, bic_gain=0.0, bic_threshold=0.0,
+            r2_improvement=0.0, beta_at_tau=0.0, n_eff=0,
+            accepted=False,
+            reject_reason="tau_m_above_ceiling",
+            search_max_used=_OD_LAGGED_TAU_M_CEILING_S,
+            boundary_hit=False,
+        )
     # Per-entity filtered values: entity_id → list[float|None] parallel to base_eligible
     _filtered_cache: dict[str, list[float | None]] = {}
 
@@ -2800,6 +2932,100 @@ def weighted_least_squares(
             for k in range(m_base):
                 if filtered_od[k] is not None:
                     X_base[k][1] = float(filtered_od[k])
+
+        # ── Workstream C: outdoor_delta_lagged auto-τ search ──
+        # Runs AFTER outdoor_delta's auto-τ has been applied so the
+        # search sees the A1-filtered OD column. The lagged column
+        # captures wall-mediated response at a different τ — typically
+        # τ_m = τ_couple × mass_ratio per Phase 1B characterization
+        # (Bacher-Madsen 2011 grey-box derivation). On the first batch
+        # we cold-start at 6h (above the OD cold-start of 4h to avoid
+        # initial collinearity); the smoothed prior plumbing in
+        # pi_controller refines τ across batches.
+        #
+        # The search builds a candidate X by appending EMA(OD, τ) to
+        # base_X — but base_X already contains the lagged column. We
+        # pass base_X WITHOUT the lagged column so the search appends
+        # rather than duplicates, then update the lagged column in
+        # place once the optimal τ is selected.
+        if _include_outdoor_delta_lagged:
+            X_no_lagged = [
+                [row[i] for i in range(len(row)) if i != _idx_outdoor_delta_lagged]
+                for row in X_base
+            ]
+            odl_tau_result = _detect_optimal_tau(
+                base_eligible, y_base, w_base,
+                values_override=od_raw_values,
+                base_X=X_no_lagged,
+                tod_cols=_tod_cols,
+                input_role="outdoor_delta_lagged",
+            )
+            odl_fallback_tau = (
+                outdoor_delta_lagged_prior_tau
+                if outdoor_delta_lagged_prior_tau is not None
+                and outdoor_delta_lagged_prior_tau > 0
+                else _OUTDOOR_DELTA_LAGGED_COLD_START_TAU_S
+            )
+            odl_tau_applied: float = odl_fallback_tau
+            if odl_tau_result is not None:
+                detected_tau_diagnostics["outdoor_delta_lagged"] = odl_tau_result
+                if (
+                    odl_tau_result.accepted
+                    and not odl_tau_result.boundary_hit
+                ):
+                    odl_tau_applied = odl_tau_result.tau
+                    detected_tau["outdoor_delta_lagged"] = odl_tau_applied
+                    _LOGGER.info(
+                        "Lag-tau detection: outdoor_delta_lagged τ=%.0fs "
+                        "(%.0f min), BIC gain=%.2f (>%.2f) [Workstream C]",
+                        odl_tau_applied, odl_tau_applied / 60,
+                        odl_tau_result.bic_gain,
+                        odl_tau_result.bic_threshold,
+                    )
+                else:
+                    _LOGGER.info(
+                        "Lag-tau detection: outdoor_delta_lagged not "
+                        "interior (BIC=%s, boundary_hit=%s) — applying "
+                        "fallback τ=%.0fs (%.1fh) for this batch; "
+                        "smoothed prior NOT updated. [Workstream C]",
+                        odl_tau_result.accepted, odl_tau_result.boundary_hit,
+                        odl_tau_applied, odl_tau_applied / 3600,
+                    )
+            else:
+                _LOGGER.info(
+                    "Lag-tau detection: outdoor_delta_lagged search "
+                    "returned no result — applying fallback τ=%.0fs "
+                    "(%.1fh). [Workstream C]",
+                    odl_tau_applied, odl_tau_applied / 3600,
+                )
+            # Always apply *some* τ to keep base-regression state
+            # consistent with X_base (we can't zero the column after
+            # base β was already solved with cold-start values without
+            # re-solving; cold-start fallback maintains consistency).
+            # Note: for profiles whose τ_m exceeds the 11h identifiability
+            # ceiling (e.g., well_insulated τ_m = 960 min, heavy_masonry
+            # 900 min), the cold-start may be a poor approximation. Phase
+            # 1B documents this — the wall lag for those profiles is
+            # not identifiable from daily-forced data per Forssell-Ljung.
+            filtered_odl_final = _apply_ema_to_values(
+                od_raw_values, od_wall_times, odl_tau_applied,
+            )
+            _filtered_cache["outdoor_delta_lagged"] = filtered_odl_final
+            for k in range(m_base):
+                v = filtered_odl_final[k]
+                if v is not None:
+                    X_base[k][_idx_outdoor_delta_lagged] = float(v)
+            col_odl_final = [
+                X_base[k][_idx_outdoor_delta_lagged]
+                for k in range(m_base)
+            ]
+            mean_odl_f = sum(col_odl_final) / m_base
+            var_odl_f = sum(
+                (c - mean_odl_f) ** 2 for c in col_odl_final
+            ) / m_base
+            col_scales_base[_idx_outdoor_delta_lagged] = (
+                math.sqrt(var_odl_f) if var_odl_f > 1e-12 else 1.0
+            )
 
         # ── Model input τ searches (using lagged outdoor_delta if accepted) ──
         for m_input in m_inputs:
