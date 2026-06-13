@@ -942,6 +942,7 @@ def run_full_stack(
                 "tick": tick,
                 "minute": tick * config.tick_minutes,
                 "room_temp": model.room_temp,
+                "wall_temp": getattr(model, "wall_temp", None),
                 "sensor_reading": sensor_reading,
                 "hp_setpoint": hp_setpoint,
                 "hp_state": hp_state,
