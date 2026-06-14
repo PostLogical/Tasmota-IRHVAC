@@ -30,6 +30,7 @@
       "active_features": [],
       "condition_number": null,
       "frozen_features": [
+        "room_rate",
         "sin_hour",
         "cos_hour"
       ],
@@ -90,6 +91,11 @@
         "coef": -0.25,
         "contribution": 4.25,
         "filtered": -17.0
+      },
+      "room_rate": {
+        "coef": 0.0,
+        "contribution": 0.0,
+        "filtered": 0.0
       },
       "sin_hour": "<NORMALIZED_SUBTREE>"
     },
@@ -189,6 +195,7 @@
         "cos_hour": "<NORMALIZED_SUBTREE>",
         "intercept": 0.0,
         "outdoor_delta": 0.25,
+        "room_rate": -0.0,
         "sin_hour": "<NORMALIZED_SUBTREE>"
       },
       "cusum_neg": 0.0,
@@ -197,11 +204,13 @@
         false,
         false,
         true,
+        true,
         true
       ],
       "frozen_mask_heat": [
         false,
         false,
+        true,
         true,
         true
       ],
@@ -210,6 +219,7 @@
         "cos_hour": "<NORMALIZED_SUBTREE>",
         "intercept": 0.0,
         "outdoor_delta": 0.25,
+        "room_rate": -0.0,
         "sin_hour": "<NORMALIZED_SUBTREE>"
       },
       "last_gain_vector": null,
