@@ -7924,9 +7924,9 @@ class TestPIControllerCoverageGaps:
         # Direct call — exercises the WLS-only log branch for None bridge entries
         pi._log_greybox_wls_comparison(bridge, wls_result)
         """Kappa between 1 and 30 yields condition_rating='weak' (line 2491)."""
-        # The buffer's condition_number is computed from features. With 4
-        # features (intercept + outdoor_delta + 2 ToD) and outdoor_delta
-        # well-varied (-2..2), κ on the corr matrix is small (close to 1).
+        # The buffer's condition_number is computed from features. With 5
+        # features (intercept + outdoor_delta + room_rate + 2 ToD) and
+        # outdoor_delta well-varied (-2..2), κ on the corr matrix is small.
         # Get to 80+ eligible obs so the multicollinearity diagnostics block
         # runs (n_eligible >= 2 * n_features).
         import time as time_mod

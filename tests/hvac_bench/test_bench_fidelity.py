@@ -155,15 +155,6 @@ class TestTickIntervalSensitivity:
     they can't be trusted.
     """
 
-    @pytest.mark.xfail(
-        reason="Tick-interval sensitivity surfaces under post-A WLS β bias "
-        "(future_work #152). The bias compounds differently at different "
-        "cadences (different observation rates → different bias magnitudes). "
-        "Workstream B's storage term should equalize behavior across cadences. "
-        "If B doesn't resolve this, it's likely a distinct cadence-sensitivity "
-        "issue and warrants separate investigation post-B.",
-        strict=True,
-    )
     def test_tick_interval_sweep(self, bench_metrics, num_regression):
         """Comfort, coefficient, and integral should be similar across tick rates.
 

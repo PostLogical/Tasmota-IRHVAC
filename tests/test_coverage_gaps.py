@@ -5587,7 +5587,7 @@ class TestTauEstimatorGaps:
             model_inputs=[{"entity_id": "sensor.a"}, {"entity_id": "sensor.b"}],
             outdoor_temp_sensor="sensor.out",
         )
-        assert mgr.n_model_inputs == 5  # 1 (outdoor_delta) + 2 model inputs + 2 ToD
+        assert mgr.n_model_inputs == 6  # 1 (outdoor_delta) + 2 model inputs + room_rate + 2 ToD
 
     def test_small_expected_change_cancels_observation(self):
         """Step magnitude <0.5°C cancels the observation (insufficient excitation)."""

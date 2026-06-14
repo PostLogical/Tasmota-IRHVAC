@@ -946,48 +946,84 @@ class TestEvaluateFeatureUnlocks:
 # ── Part 3: Learning State Sensor ────────────────────────────────────────
 
 
+class TestFeatureLayoutCanary:
+    """Canary for the production feature layout — fails LOUDLY on any change.
+
+    If this test fails you changed the feature set (added / removed / reordered
+    a feature).  This is NOT a "just update the expected list and move on" fix:
+    the layout is POSITIONAL.  ``beta_batch``, ``beta_std_err``,
+    ``frozen_features``, ``coeff_clamps``, ``feature_scales``, and the WLS
+    internal↔feature_order remap in ``batch_learning.weighted_least_squares``
+    all index features by position.
+
+    When this fails: update the expected list here AND audit every positional
+    ``beta_batch`` / frozen-index reader for the new layout.  The layout-swap
+    bug that motivated this canary came from exactly such a mismatch —
+    ``room_rate`` was added as a regressor (B1.5) without updating positional
+    readers, silently corrupting coefficients and blocking feature unlocks.
+    """
+
+    def test_canonical_feature_order(self):
+        pi = FakePIEntity(_make_config_with_inputs(n_inputs=2))._pi
+        assert pi._inputs.build_feature_names() == [
+            "intercept", "outdoor_delta", "input_0", "input_1",
+            "room_rate", "sin_hour", "cos_hour",
+        ]
+
+
 class TestLearningState:
     """Tests for get_learning_state() method."""
 
+    @staticmethod
+    def _cold_start_frozen(pi) -> set[str]:
+        """Feature names marked frozen_at_init — the cold-start staged set.
+
+        Derived from the FeatureLayout so these tests track the feature set
+        automatically rather than hardcoding counts that rot silently when
+        the layout changes (see TestFeatureLayoutCanary).
+        """
+        return {
+            name
+            for name, frozen in zip(pi._features.names, pi._features.frozen_mask())
+            if frozen
+        }
+
     def test_learning_state_all_frozen(self):
-        """All features frozen → 'Learning'."""
-        entity = self._make_entity(n_inputs=2)
-        state = entity._pi.get_learning_state()
+        """Cold start → every frozen_at_init feature frozen, none active → 'Learning'."""
+        pi = self._make_entity(n_inputs=2)._pi
+        state = pi.get_learning_state()
         assert state["state"] == "Learning"
-        # 2 model inputs + 2 ToD = 4 frozen features
-        assert len(state["frozen_features"]) == 4
-        assert len(state["active_features"]) == 0
+        assert set(state["frozen_features"]) == self._cold_start_frozen(pi)
+        assert state["active_features"] == []
 
     def test_learning_state_all_unfrozen(self):
-        """All features unfrozen → 'Optimized'."""
-        entity = self._make_entity(n_inputs=2)
-        pi = entity._pi
+        """All staged features unfrozen → 'Optimized'."""
+        pi = self._make_entity(n_inputs=2)._pi
+        cold_frozen = self._cold_start_frozen(pi)
         for i in range(2, pi._rls_heat.n):
             pi._rls_heat.frozen[i] = False
         state = pi.get_learning_state()
         assert state["state"] == "Optimized"
-        assert len(state["frozen_features"]) == 0
-        # 2 model inputs + 2 ToD = 4 active features
-        assert len(state["active_features"]) == 4
+        assert state["frozen_features"] == []
+        # Every feature that started frozen is now active.
+        assert set(state["active_features"]) == cold_frozen
 
     def test_learning_state_partial(self):
-        """Some frozen, some unfrozen → 'Optimizing'."""
-        entity = self._make_entity(n_inputs=2)
-        pi = entity._pi
-        pi._rls_heat.frozen[2] = False  # Unfreeze one model input
+        """One model input unfrozen → 'Optimizing'."""
+        pi = self._make_entity(n_inputs=2)._pi
+        cold_frozen = self._cold_start_frozen(pi)
+        pi._rls_heat.frozen[2] = False  # index 2 = first model input (input_0)
         state = pi.get_learning_state()
         assert state["state"] == "Optimizing"
-        # 1 model input + 2 ToD still frozen = 3 frozen
-        assert len(state["frozen_features"]) == 3
-        assert len(state["active_features"]) == 1
+        assert set(state["active_features"]) == {"input_0"}
+        assert set(state["frozen_features"]) == cold_frozen - {"input_0"}
 
     def test_learning_state_no_inputs(self):
-        """No user model inputs → ToD features still exist and start frozen."""
-        entity = FakePIEntity(make_pi_config())
-        state = entity._pi.get_learning_state()
-        # ToD features are frozen at cold start → "Learning"
+        """No user model inputs → room_rate + ToD still start frozen → 'Learning'."""
+        pi = FakePIEntity(make_pi_config())._pi
+        state = pi.get_learning_state()
         assert state["state"] == "Learning"
-        assert len(state["frozen_features"]) == 2  # sin_hour, cos_hour
+        assert set(state["frozen_features"]) == self._cold_start_frozen(pi)
 
     def test_learning_state_attributes(self):
         """State includes expected attributes."""
@@ -1420,6 +1456,46 @@ class TestFeatureUnlockEndToEnd:
         # Feature should now be unfrozen
         assert not pi._rls_heat.frozen[2], (
             "Feature should have been unlocked by batch analysis"
+        )
+
+    def test_room_rate_unlocks_with_storage_signal(self):
+        """room_rate (the C·dT/dt storage regressor) unlocks frozen→active
+        when the data carries an identifiable storage coefficient.
+
+        Companion to test_feature_unlocks_after_batch: that one guards model
+        inputs (which the frozen_features layout bug had blocked entirely);
+        this one guards the base room_rate regressor.  Index derived from the
+        layout, not hardcoded (see TestFeatureLayoutCanary).
+        """
+        # n_inputs=1 → room_rate sits at production index 3 but WLS-internal
+        # index 2 (a swapped position), so this also guards the output remap:
+        # the unlock gate must read room_rate's std_err, not input_0's.
+        config = _make_config_with_inputs(n_inputs=1)
+        entity = FakePIEntity(config)
+        pi = entity._pi
+        rr_idx = pi._inputs.build_feature_names().index("room_rate")
+        assert pi._rls_heat.frozen[rr_idx]  # frozen_at_init
+
+        base_time = 1736935200.0
+        for i in range(40):
+            od = float(i % 10)
+            # input_0 = 0 (no variance → held), so room_rate is the only
+            # staged feature with signal.  room_rate carries a real storage
+            # coefficient (β=3.0 ≠ seed 0), varied independently of
+            # outdoor_delta within the admission band (|rate| < 5×0.02) and
+            # smoothly so the EMA filter preserves it.
+            rr = 0.05 * math.sin(i * 0.4)
+            sp = 22.0 + 0.3 * od + 3.0 * rr
+            pi._observation_buffer_heat.add(_make_obs(
+                [1.0, od, 0.0], sp=sp, cur=20.0, rate=rr,
+                wall_time=base_time + i * 2160.0,  # 36 min apart → spans 24h
+            ))
+
+        pi._entity._attr_hvac_mode = HVACMode.HEAT
+        pi._run_batch_analysis()
+
+        assert not pi._rls_heat.frozen[rr_idx], (
+            "room_rate should unlock once its storage coefficient is identifiable"
         )
 
     def test_feature_stays_frozen_no_data(self):

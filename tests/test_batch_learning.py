@@ -395,6 +395,109 @@ class TestCompareAndReport:
         assert any("insufficient variance" in r.message for r in caplog.records)
 
 
+# ── feature_order output-layout contract ─────────────────────────────
+
+
+class TestFeatureOrderLayout:
+    """beta_batch / beta_std_err / held_features are returned in the
+    caller's feature_order — not WLS's internal column order.
+
+    Regression guard for the layout-swap bug: WLS solves with room_rate as
+    a base regressor at internal index 2 (ahead of model_inputs), while
+    callers place room_rate AFTER model_inputs (build_feature_names
+    convention).  The output must be remapped so positional access by
+    feature_order yields the right feature.  See beta_layout_swap_audit.
+
+    Strategy: fit the SAME observations under two feature_orders that
+    differ only in the room_rate / input_0 ordering.  The same feature
+    must get the same coefficient regardless of where the caller lists it.
+    Pre-fix, beta_batch was bit-identical positionally across both orders
+    (it ignored feature_order), so named access disagreed.
+    """
+
+    def _make_obs(self) -> list[Observation]:
+        obs = []
+        for i in range(60):
+            outdoor_delta = float(i % 10) - 4.0
+            solar = (i % 7) * 0.15
+            # room_rate within the admission band (|rr| < 5×0.02), varied
+            # independently of outdoor_delta / solar so it's identifiable.
+            room_rate = 0.06 * math.sin(i * 0.5)
+            true_offset = (
+                1.0 + 0.5 * outdoor_delta + 0.3 * solar + 3.0 * room_rate
+            )
+            obs.append(_make_test_obs(
+                features=[1.0, outdoor_delta, solar],
+                sp=20.0 + true_offset,
+                cur=20.0,
+                rate=room_rate,
+                wall_time=_spread_wall_time(i),
+            ))
+        return obs
+
+    def test_room_rate_and_input_not_swapped(self):
+        obs = self._make_obs()
+        model_inputs = [{"entity_id": _TEST_ENTITIES[0], "name": "input_0"}]
+        # input_0 BEFORE room_rate — production / build_feature_names order.
+        order_a = ["intercept", "outdoor_delta", "input_0", "room_rate",
+                   "sin_hour", "cos_hour"]
+        # room_rate BEFORE input_0 — matches WLS's internal column order.
+        order_b = ["intercept", "outdoor_delta", "room_rate", "input_0",
+                   "sin_hour", "cos_hour"]
+        res_a = weighted_least_squares(
+            obs, n_features=len(order_a), min_observations=20,
+            feature_order=order_a, model_inputs=model_inputs,
+            detect_lag=False,
+        )
+        res_b = weighted_least_squares(
+            obs, n_features=len(order_b), min_observations=20,
+            feature_order=order_b, model_inputs=model_inputs,
+            detect_lag=False,
+        )
+        assert res_a is not None and res_b is not None
+
+        def named(res, order):
+            return {name: res.beta_batch[order.index(name)] for name in order}
+
+        a = named(res_a, order_a)
+        b = named(res_b, order_b)
+
+        # Same feature → same coefficient, independent of list position.
+        for name in ("intercept", "outdoor_delta", "input_0", "room_rate"):
+            assert abs(a[name] - b[name]) < 1e-9, (
+                f"{name} coefficient depends on its feature_order position: "
+                f"{a[name]} vs {b[name]} — layout not remapped"
+            )
+
+        # Teeth: the swap is only observable when room_rate and input_0 have
+        # genuinely distinct coefficients on this data.
+        assert abs(a["room_rate"] - a["input_0"]) > 0.1
+
+    def test_std_err_follows_feature_order(self):
+        """beta_std_err is remapped alongside beta_batch."""
+        obs = self._make_obs()
+        model_inputs = [{"entity_id": _TEST_ENTITIES[0], "name": "input_0"}]
+        order_a = ["intercept", "outdoor_delta", "input_0", "room_rate",
+                   "sin_hour", "cos_hour"]
+        order_b = ["intercept", "outdoor_delta", "room_rate", "input_0",
+                   "sin_hour", "cos_hour"]
+        res_a = weighted_least_squares(
+            obs, n_features=len(order_a), min_observations=20,
+            feature_order=order_a, model_inputs=model_inputs, detect_lag=False,
+        )
+        res_b = weighted_least_squares(
+            obs, n_features=len(order_b), min_observations=20,
+            feature_order=order_b, model_inputs=model_inputs, detect_lag=False,
+        )
+        assert res_a is not None and res_b is not None
+        for name in ("input_0", "room_rate"):
+            se_a = res_a.beta_std_err[order_a.index(name)]
+            se_b = res_b.beta_std_err[order_b.index(name)]
+            assert abs(se_a - se_b) < 1e-9, (
+                f"{name} std_err depends on feature_order position"
+            )
+
+
 # ── Persistent Excitation Filtering ──────────────────────────────────
 
 

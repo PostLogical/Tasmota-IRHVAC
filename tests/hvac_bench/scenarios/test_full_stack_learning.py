@@ -1023,13 +1023,6 @@ class TestStagedModelInputRollout:
             f"{[f'{j:.3f}' for j in per_run_max]}"
         )
 
-    @pytest.mark.xfail(
-        reason="Integral wind-up during staged feature unlocks — WLS β bias "
-        "(future_work #152) keeps the integral compensating for biased FF "
-        "predictions, so the bound assertions fail. Workstream B's storage "
-        "term should let the integral relax once β converges correctly.",
-        strict=True,
-    )
     def test_no_integral_runaway_during_unlocks(self, bench_metrics, num_regression):
         """Integral should stay bounded through all feature unlocks."""
         config = self._make_config(n_days=30)

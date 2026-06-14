@@ -3085,12 +3085,55 @@ def weighted_least_squares(
                     if filtered_od_final[k] is not None:
                         X_base[k][1] = float(filtered_od_final[k])
 
+    # ── WLS-internal ↔ caller feature_order index map ───────────────
+    # The solver works in its own column order: base regressors first
+    # (intercept, outdoor_delta, then room_rate and/or outdoor_delta_lagged
+    # when requested), then model_inputs at n_base + feat_idx, then sin/cos
+    # (estimated as nuisance, discarded).  Callers index everything in
+    # feature_order, where room_rate sits AFTER model_inputs
+    # (build_feature_names convention).  Build the permutation once so BOTH
+    # the inbound frozen_features set and the outbound beta/std_err/held are
+    # translated at the single boundary.  ``_perm[internal_idx]`` is the
+    # feature_order position; ``_feat_to_internal`` is its inverse.
+    _internal_order: list[str] = ["intercept", "outdoor_delta"]
+    if _include_room_rate:
+        _internal_order.append("room_rate")
+    if _include_od_lagged:
+        _internal_order.append("outdoor_delta_lagged")
+    for _j, _m_input in enumerate(m_inputs):
+        _internal_order.append(_m_input.get("name", f"input_{_j}"))
+    _remap_layout = feature_order is not None and len(feature_order) == n
+    if _remap_layout:
+        _accounted = set(_internal_order)
+        for _name in feature_order:
+            if _name not in _accounted:
+                _internal_order.append(_name)
+                _accounted.add(_name)
+        assert sorted(_internal_order) == sorted(feature_order), (
+            f"WLS internal_order {_internal_order} is not a permutation "
+            f"of feature_order {feature_order}"
+        )
+        _perm = [feature_order.index(_name) for _name in _internal_order]
+        _feat_to_internal = {_fo: _i for _i, _fo in enumerate(_perm)}
+    else:
+        _perm = list(range(n))
+        _feat_to_internal = {_i: _i for _i in range(n)}
+
     held: set[int] = set()
     # Frozen features (from per-feature gating) are treated as held: batch
     # WLS is the sole coefficient estimator (online RLS removed in 4d7e77a),
     # and ``frozen`` is the persistent staged-admission record (Bacher-Madsen
     # forward selection) — a feature not yet admitted is held at its prior.
-    _frozen = frozen_features or set()
+    # frozen_features arrives in caller (feature_order) layout; remap to
+    # WLS-internal indices so the model-input held-check below (coeff_idx =
+    # feat_idx + n_base, internal) compares like-for-like.  Without this, a
+    # frozen room_rate (a base regressor at a different position in each
+    # layout) is misread as a model input's frozen bit and blocks its unlock.
+    _frozen = {
+        _feat_to_internal[_f]
+        for _f in (frozen_features or set())
+        if _f in _feat_to_internal
+    }
     active_input_indices: list[int] = []
     for feat_idx, m_input in enumerate(m_inputs):
         coeff_idx = feat_idx + n_base
@@ -3211,6 +3254,23 @@ def weighted_least_squares(
                 std_err[i] = (
                     hac_norm[i] / col_scales_base[i] if col_scales_base[i] > 0 else 0.0
                 )
+
+    # ── Remap WLS-internal layout → caller's feature_order ──────────
+    # beta/std_err/held are in WLS-internal order; remap to feature_order
+    # using the permutation built above (the single boundary).  Done BEFORE
+    # the held-fill (which reads current_beta in feature_order layout), the
+    # Phase-3 residual (full_X is feature_order layout), the A5 diagnostic,
+    # and every downstream consumer (the RLS copy, compare_and_report,
+    # compute_blended_update, fuse_batch_greybox).
+    if _remap_layout:
+        remapped_beta = [0.0] * n
+        remapped_std = [float("inf")] * n
+        for _src, _dst in enumerate(_perm):
+            remapped_beta[_dst] = beta[_src]
+            remapped_std[_dst] = std_err[_src]
+        beta = remapped_beta
+        std_err = remapped_std
+        held = {_perm[_j] for _j in held}
 
     # Fill held features from current model
     fallback = current_beta if current_beta else [0.0] * n
