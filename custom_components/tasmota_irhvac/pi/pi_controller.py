@@ -737,8 +737,10 @@ class PIController:
         # Workstream B: room_rate (dT/dt) as a thermal-storage regressor.
         # Seed=0 (no prior — capacity isn't known a priori), unclamped, scale=0.01
         # (typical |room_rate| during transients ~0.01-0.05 °C/min), frozen at
-        # cold start. β captures C·dT/dt — should converge negative (positive
-        # dT/dt means room is rising, needing less HP). See future_work #152.
+        # cold start. β is the coefficient on dT/dt: by the B1.5 heat-balance
+        # ODE (hp_setpoint − T_room = (C/k)·dT/dt + (UA/k)·outdoor_delta + Σ Q_i/k)
+        # it equals C/k > 0, so it should converge positive (observed ≈ +1.85).
+        # See future_work #152 and batch_learning.py "Workstream B1.5".
         specs.append(FeatureSpec(
             name="room_rate", role="storage",
             seed_heat=0.0, seed_cool=0.0,
