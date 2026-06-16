@@ -1889,6 +1889,46 @@ class TestBiasDecomposition:
             truth=truth,
         )
 
+    @pytest.mark.parametrize(
+        "profile_name,truth",
+        [("standard_residential", TRUTH_STD_RESIDENTIAL),
+         ("drafty_bungalow", TRUTH_DRAFTY)],
+        ids=["std_resi", "drafty"],
+    )
+    def test_A_tau_salvage_sweep(self, bench_metrics, profile_name, truth):
+        """Is A's *mechanism* salvageable, or is OD-filtering fundamentally
+        wrong for β_outdoor?
+
+        Sweep τ_od (via the freeze_tau seam, solar left raw — matching the
+        best estimator cell 2) from 0 (= raw) up through the physical
+        thermal range (~1h) to A's diurnal-fooled detected value (~6.5h),
+        and record β_outdoor bias at each. Real weather only (the
+        load-bearing mode).
+
+        Reading: if the bias-minimising τ_od is 0, ANY OD-filtering hurts →
+        A's mechanism (not just its τ-search) is wrong here → remove. If a
+        physical τ_od (~3600–4500s) beats raw, A is salvageable by
+        constraining its τ-search to the physical range. Diagnostic.
+        """
+        taus = [0.0, 1800.0, 3600.0, 4500.0, 7200.0, 14400.0, 23558.0]
+        FO3 = ["intercept", "outdoor_delta", "solar"]
+        obs = self._profile_buffer(profile_name, "real", solar_off=False)
+        best_tau, best_bias = None, float("inf")
+        for tau in taus:
+            res = _wls_fit(
+                observations=obs, feature_order=FO3,
+                model_inputs=_SOLAR_MODEL_INPUT_DICT, detect_lag=True,
+                freeze_tau={"outdoor_delta": tau, "solar": 0.0},
+                admission_outlier_multiplier=5.0, use_uniform_weights=True,
+            )
+            bias = abs(_beta_named(res, FO3)["outdoor_delta"] - truth)
+            bench_metrics[f"tau{int(tau)}_bias"] = bias
+            if bias < best_bias:
+                best_bias, best_tau = bias, tau
+        bench_metrics["best_tau_s"] = best_tau
+        bench_metrics["best_bias"] = best_bias
+        bench_metrics["raw_tau0_bias"] = bench_metrics["tau0_bias"]
+
 
 # ── Diagnostics (answer pointed questions about the test results) ───────
 
