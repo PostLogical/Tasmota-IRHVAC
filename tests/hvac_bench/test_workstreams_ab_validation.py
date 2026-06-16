@@ -1765,63 +1765,82 @@ class TestBiasDecomposition:
 
     TRUTH = TRUTH_STD_RESIDENTIAL
 
+    # Profiles to sweep: (profile_name, closed-loop truth β_outdoor).
+    # Spans thermal envelopes — tight std_resi, leaky living_room, leakier
+    # drafty_bungalow — so the solar-OVB pattern can be checked across
+    # different outdoor/solar dynamics, not just one house.
+    _PROFILE_SWEEP = [
+        ("standard_residential", TRUTH_STD_RESIDENTIAL),
+        ("living_room", TRUTH_LIVING_ROOM),
+        ("drafty_bungalow", TRUTH_DRAFTY),
+    ]
+
     @staticmethod
-    def _solar_off_buffer(weather_mode: str) -> list[Observation]:
-        """std_resi run identical to std_resi_buffer but with solar forcing
-        pinned to zero (schedule → 0). Gives cell 1 for the CURRENT weather
-        mode (Step 3A's zero-solar fixture is synth-only)."""
+    def _profile_buffer(
+        profile_name: str, weather_mode: str, *, solar_off: bool,
+    ) -> list[Observation]:
+        """72h std-config CL run for ``profile_name``. ``solar_off`` pins
+        the solar schedule to zero (cell 1); otherwise solar is the normal
+        diurnal (synth) or real-weather schedule."""
         n_days = 3
-        common = dict(
-            n_days=n_days, profile_name="standard_residential",
-            desired_c=20.5, mode="heat", noise_sigma=0.1, noise_seed=42,
+        if weather_mode == "real":
+            outdoor_fn, solar_fn = _real_weather_schedules(n_days)
+        else:
+            outdoor_fn, solar_fn = None, None  # None → diurnal default
+        sched = (lambda m: 0.0) if solar_off else solar_fn
+        kw = dict(
+            n_days=n_days, profile_name=profile_name, desired_c=20.5,
+            mode="heat", noise_sigma=0.1, noise_seed=42,
             model_inputs=[_build_solar_model_input(
-                true_ff_coef=-3.0, schedule=lambda m: 0.0)],
+                true_ff_coef=-3.0, schedule=sched)],
         )
         if weather_mode == "real":
-            outdoor_fn, _solar_fn = _real_weather_schedules(n_days)
-            config = FullStackConfig(outdoor_schedule=outdoor_fn, **common)
+            config = FullStackConfig(outdoor_schedule=outdoor_fn, **kw)
         else:
             config = FullStackConfig(
-                outdoor_base_c=-2.0, outdoor_diurnal_c=8.0, **common)
+                outdoor_base_c=-2.0, outdoor_diurnal_c=8.0, **kw)
         _result, obs = _run_full_stack_capture(config)
         return obs
 
-    def test_beta_outdoor_bias_decomposition(self, bench_metrics, std_resi_buffer):
-        """Decompose β_outdoor bias into solar-forcing vs solar-regressor
-        vs A-filter contributions. Diagnostic — records, does not assert."""
-        obs = std_resi_buffer["observations"]
-        weather_mode = std_resi_buffer["weather_mode"]
-
+    @staticmethod
+    def _record_decomposition(
+        bench_metrics: dict[str, Any],
+        obs_on: list[Observation],
+        obs_off: list[Observation],
+        truth: float,
+    ) -> None:
+        """Run the 4-cell decomposition on a solar-on buffer (cells 2/3/4)
+        and a solar-off buffer (cell 1), recording the full table + deltas
+        + A's detected τ to ``bench_metrics``."""
         outdoor = [
             (o.outdoor_temp_c if o.outdoor_temp_c is not None else 0.0)
-            for o in obs
+            for o in obs_on
         ]
-        solar = [(o.raw_readings or {}).get("sensor.solar", 0.0) for o in obs]
+        solar = [(o.raw_readings or {}).get("sensor.solar", 0.0) for o in obs_on]
         bench_metrics["od_solar_corr"] = abs(_pearson_corr(outdoor, solar))
 
         FO3 = ["intercept", "outdoor_delta", "solar"]
         FO2 = ["intercept", "outdoor_delta"]
 
-        def _fit(feature_order, model_inputs, detect_lag, observations=obs):
+        def _fit(feature_order, model_inputs, detect_lag, observations):
             res = _wls_fit(
                 observations=observations, feature_order=feature_order,
                 model_inputs=model_inputs, detect_lag=detect_lag,
                 admission_outlier_multiplier=5.0, use_uniform_weights=True,
             )
             beta = _beta_named(res, feature_order)["outdoor_delta"]
-            return beta, abs(beta - self.TRUTH), getattr(res, "detected_tau", {}) or {}
+            return beta, abs(beta - truth), getattr(res, "detected_tau", {}) or {}
 
         # cell 4: forcing ON, solar regressor OMITTED
-        b_omit, bias_omit, _ = _fit(FO2, None, False)
+        b_omit, bias_omit, _ = _fit(FO2, None, False, obs_on)
         # cell 2: forcing ON, solar regressor raw (pre-A)
-        b_raw, bias_raw, _ = _fit(FO3, _SOLAR_MODEL_INPUT_DICT, False)
+        b_raw, bias_raw, _ = _fit(FO3, _SOLAR_MODEL_INPUT_DICT, False, obs_on)
         # cell 3: forcing ON, solar regressor + A τ-filter (post-A)
-        b_filt, bias_filt, tau = _fit(FO3, _SOLAR_MODEL_INPUT_DICT, True)
-        # cell 1: forcing OFF control (own run for this weather mode)
-        off_obs = self._solar_off_buffer(weather_mode)
-        b_off, bias_off, _ = _fit(FO2, None, False, observations=off_obs)
+        b_filt, bias_filt, tau = _fit(FO3, _SOLAR_MODEL_INPUT_DICT, True, obs_on)
+        # cell 1: forcing OFF control
+        b_off, bias_off, _ = _fit(FO2, None, False, obs_off)
 
-        bench_metrics["truth"] = self.TRUTH
+        bench_metrics["truth"] = truth
         bench_metrics["c1_forcing_off_beta"] = b_off
         bench_metrics["c1_forcing_off_bias"] = bias_off
         bench_metrics["c4_solar_omitted_beta"] = b_omit
@@ -1834,9 +1853,41 @@ class TestBiasDecomposition:
         bench_metrics["d_unmodeled_solar"] = bias_omit - bias_off   # cell4 − cell1
         bench_metrics["d_add_raw_regressor"] = bias_raw - bias_omit  # cell2 − cell4
         bench_metrics["d_A_filter"] = bias_filt - bias_raw           # cell3 − cell2
-        # Experiment C: what τ does A detect on this mode (does it rail?).
+        # Experiment C: what τ does A detect (does it rail?).
         bench_metrics["tau_od_detected_s"] = tau.get("outdoor_delta", float("nan"))
         bench_metrics["tau_solar_detected_s"] = tau.get("solar", float("nan"))
+
+    def test_beta_outdoor_bias_decomposition(self, bench_metrics, std_resi_buffer):
+        """Decompose β_outdoor bias into solar-forcing vs solar-regressor
+        vs A-filter contributions on std_resi. Diagnostic — records, does
+        not assert. Reuses the shared std_resi_buffer for cell 2/3/4."""
+        self._record_decomposition(
+            bench_metrics,
+            obs_on=std_resi_buffer["observations"],
+            obs_off=self._profile_buffer(
+                "standard_residential", std_resi_buffer["weather_mode"],
+                solar_off=True,
+            ),
+            truth=self.TRUTH,
+        )
+
+    @pytest.mark.parametrize(
+        "profile_name,truth", _PROFILE_SWEEP,
+        ids=[p[0] for p in _PROFILE_SWEEP],
+    )
+    def test_bias_decomposition_across_profiles(
+        self, bench_metrics, weather_mode, profile_name, truth,
+    ):
+        """Same decomposition across thermal envelopes (std_resi /
+        living_room / drafty_bungalow) to check the solar-OVB pattern and
+        A's behaviour generalise beyond one house. Diagnostic — records,
+        does not assert."""
+        self._record_decomposition(
+            bench_metrics,
+            obs_on=self._profile_buffer(profile_name, weather_mode, solar_off=False),
+            obs_off=self._profile_buffer(profile_name, weather_mode, solar_off=True),
+            truth=truth,
+        )
 
 
 # ── Diagnostics (answer pointed questions about the test results) ───────
