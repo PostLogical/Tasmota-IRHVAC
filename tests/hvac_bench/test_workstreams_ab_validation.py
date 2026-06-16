@@ -1778,11 +1778,12 @@ class TestBiasDecomposition:
     @staticmethod
     def _profile_buffer(
         profile_name: str, weather_mode: str, *, solar_off: bool,
+        n_days: int = 3,
     ) -> list[Observation]:
-        """72h std-config CL run for ``profile_name``. ``solar_off`` pins
-        the solar schedule to zero (cell 1); otherwise solar is the normal
-        diurnal (synth) or real-weather schedule."""
-        n_days = 3
+        """``n_days``-long std-config CL run for ``profile_name``.
+        ``solar_off`` pins the solar schedule to zero (cell 1); otherwise
+        solar is the normal diurnal (synth) or real-weather schedule. Longer
+        ``n_days`` gives more diurnal cycles for solar τ identification."""
         if weather_mode == "real":
             outdoor_fn, solar_fn = _real_weather_schedules(n_days)
         else:
@@ -1910,9 +1911,16 @@ class TestBiasDecomposition:
         physical τ_od (~3600–4500s) beats raw, A is salvageable by
         constraining its τ-search to the physical range. Diagnostic.
         """
-        taus = [0.0, 1800.0, 3600.0, 4500.0, 7200.0, 14400.0, 23558.0]
+        self._tau_sweep(bench_metrics, self._profile_buffer(
+            profile_name, "real", solar_off=False), truth)
+
+    @staticmethod
+    def _tau_sweep(bench_metrics, obs, truth):
+        """Sweep τ_od (freeze_tau, solar raw) and record β_outdoor bias at
+        each, plus the bias-minimising τ. Shared by the 72h and long-buffer
+        sweeps."""
+        taus = [0.0, 1800.0, 3600.0, 4500.0, 7200.0, 14400.0, 22500.0, 28800.0]
         FO3 = ["intercept", "outdoor_delta", "solar"]
-        obs = self._profile_buffer(profile_name, "real", solar_off=False)
         best_tau, best_bias = None, float("inf")
         for tau in taus:
             res = _wls_fit(
@@ -1928,6 +1936,42 @@ class TestBiasDecomposition:
         bench_metrics["best_tau_s"] = best_tau
         bench_metrics["best_bias"] = best_bias
         bench_metrics["raw_tau0_bias"] = bench_metrics["tau0_bias"]
+
+    # ── Long-buffer re-investigation (solar τ id needs many diurnal cycles) ──
+    # 72h = 3 cycles is too few to identify solar's wall-mediated lag (τ_solar
+    # rails). std_resi tau_wall = tau_couple × mass_ratio = 75 × 5 = 375 min =
+    # 6.25h, so the EXPECTED slow lag for BOTH outdoor_delta and solar is
+    # ~6.25h. These tests re-run on 30 days (~30 cycles) to see whether solar
+    # identifies and whether the τ_od/β_outdoor picture holds with real power.
+    _LONG_N_DAYS = 30
+
+    def test_long_buffer_decomposition(self, bench_metrics, weather_mode):
+        """30-day std_resi decomposition. Records the 4 cells AND the τ_od /
+        τ_solar A detects — the key question being whether τ_solar still
+        rails with 30 diurnal cycles, and whether post-A (BOTH filtered)
+        then helps β_outdoor instead of hurting."""
+        self._record_decomposition(
+            bench_metrics,
+            obs_on=self._profile_buffer(
+                "standard_residential", weather_mode,
+                solar_off=False, n_days=self._LONG_N_DAYS),
+            obs_off=self._profile_buffer(
+                "standard_residential", weather_mode,
+                solar_off=True, n_days=self._LONG_N_DAYS),
+            truth=TRUTH_STD_RESIDENTIAL,
+        )
+
+    def test_long_buffer_tau_sweep(self, bench_metrics, weather_mode):
+        """τ_od sweep on the 30-day std_resi buffer: does the β_outdoor
+        minimum stay near tau_env (~1h) or move toward tau_wall (~6.25h)
+        once there are enough cycles to identify the slow lag?"""
+        self._tau_sweep(
+            bench_metrics,
+            self._profile_buffer(
+                "standard_residential", weather_mode,
+                solar_off=False, n_days=self._LONG_N_DAYS),
+            TRUTH_STD_RESIDENTIAL,
+        )
 
 
 # ── Diagnostics (answer pointed questions about the test results) ───────
