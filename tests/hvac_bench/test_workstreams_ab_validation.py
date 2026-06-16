@@ -407,6 +407,17 @@ def living_room_dual_arm(weather_mode) -> Any:
 
     synth: sinusoidal outdoor, diurnal_solar. real: WINTER_TYPICAL 30-day
     window from the multi-year CSV.
+
+    Solar is configured as a MEASURED model input (``ModelInputSpec`` with
+    ``input_role="solar"``) — NOT via the ``solar_schedule`` field. The
+    distinction is load-bearing: ``solar_schedule`` is an *unmeasured*
+    disturbance that ``full_stack_runner`` does not even wire (the dead
+    ``solar_fn`` at full_stack_runner.py:603), so a prior version of this
+    fixture that set ``solar_schedule`` got ZERO solar in the closed-loop
+    arm and solar-in-plant-but-unrecorded in the open-loop arm — an
+    asymmetric, solar-free scenario. A ``ModelInputSpec`` drives the plant
+    AND records ``sensor.solar`` in both arms' observations, so Step 1B can
+    regress solar as a real feature in both pre-B and post-B replays.
     """
     n_days = 30
     base_kwargs = dict(
@@ -423,13 +434,16 @@ def living_room_dual_arm(weather_mode) -> Any:
         config = BiasAttributionConfig(
             **base_kwargs,
             outdoor_schedule=outdoor_fn,
-            solar_schedule=solar_fn,
+            model_inputs=[_build_solar_model_input(
+                true_ff_coef=-3.0, schedule=solar_fn,
+            )],
         )
     else:
         config = BiasAttributionConfig(
             **base_kwargs,
             outdoor_base_c=-2.0,
             outdoor_diurnal_c=8.0,
+            model_inputs=[_build_solar_model_input(true_ff_coef=-3.0)],
         )
     result = run_bias_attribution(config)
     # Attach weather_mode for tests that need to record it.
@@ -881,23 +895,29 @@ class TestStep1B_WorkstreamB_FalsifyingTest:
         *,
         post_b: bool,
         detect_lag: bool = True,
-    ) -> tuple[float, float]:
+    ) -> tuple[dict[str, float], float]:
         """Replay a captured observation set through WLS for pre-B or
-        post-B config and return (β_outdoor, SE_outdoor).
+        post-B config and return (β dict, SE_outdoor).
 
         SE is from BatchResult.std_err_lower_bound (the WLS std errors,
         same field bias_attribution test uses for ol_se).
+
+        Solar is a MEASURED regressor in BOTH arms (Bug 2 fix): the
+        living_room scenario now drives solar via a ModelInputSpec, so the
+        observations carry ``sensor.solar``. Including it in both pre-B and
+        post-B controls for the solar omitted-variable so the pre→post bias
+        change isolates B's storage column, not a solar confound.
         """
         if post_b:
-            feature_order = ["intercept", "outdoor_delta", "room_rate"]
+            feature_order = ["intercept", "outdoor_delta", "room_rate", "solar"]
             multiplier = 5.0
         else:
-            feature_order = ["intercept", "outdoor_delta"]
+            feature_order = ["intercept", "outdoor_delta", "solar"]
             multiplier = 1.0
         res = _wls_fit(
             observations=observations,
             feature_order=feature_order,
-            model_inputs=None,
+            model_inputs=_SOLAR_MODEL_INPUT_DICT,
             detect_lag=detect_lag,
             admission_outlier_multiplier=multiplier,
             use_uniform_weights=True,
@@ -906,7 +926,7 @@ class TestStep1B_WorkstreamB_FalsifyingTest:
         idx = feature_order.index("outdoor_delta")
         se_list = getattr(res, "beta_std_err", None) or []
         se = se_list[idx] if idx < len(se_list) else float("nan")
-        return beta["outdoor_delta"], se
+        return beta, se
 
     def test_premise_arms_capture_real_observations(
         self, bench_metrics, living_room_dual_arm
@@ -948,18 +968,26 @@ class TestStep1B_WorkstreamB_FalsifyingTest:
         # we want the *raw observations* the WLS saw, so we can re-fit.
         cl_arm = living_room_dual_arm.closed_loop
         ol_arm = living_room_dual_arm.open_loop
-        # The bias_attribution runner snapshots CL buffer at the last
-        # tick via Checkpoint and uses it to build the IdentifiabilityReport.
-        # The ArmResult exposes raw_full_stack but the buffer snapshot lives
-        # in a closure. We re-derive by accessing the controller's buffer
-        # from the FullStackResult — same path the runner used.
+        # Both arms expose the exact observation set their WLS saw via
+        # ArmResult.observations (carrying raw_readings incl. sensor.solar).
         cl_pi_buf = self._extract_cl_buffer(cl_arm)
         ol_observations = ol_arm.raw_open_loop.observations
 
-        cl_beta_pre, _ = self._replay_arm(cl_pi_buf, post_b=False)
-        ol_beta_pre, ol_se_pre = self._replay_arm(ol_observations, post_b=False)
-        cl_beta_post, _ = self._replay_arm(cl_pi_buf, post_b=True)
-        ol_beta_post, ol_se_post = self._replay_arm(ol_observations, post_b=True)
+        cl_pre, _ = self._replay_arm(cl_pi_buf, post_b=False)
+        ol_pre, ol_se_pre = self._replay_arm(ol_observations, post_b=False)
+        cl_post, _ = self._replay_arm(cl_pi_buf, post_b=True)
+        ol_post, ol_se_post = self._replay_arm(ol_observations, post_b=True)
+
+        cl_beta_pre = cl_pre["outdoor_delta"]
+        ol_beta_pre = ol_pre["outdoor_delta"]
+        cl_beta_post = cl_post["outdoor_delta"]
+        ol_beta_post = ol_post["outdoor_delta"]
+        # Record solar β so Step 4 can confirm solar is genuinely
+        # identified (not held) in both arms now that it's measured.
+        bench_metrics["cl_beta_solar_pre_b"] = cl_pre.get("solar", float("nan"))
+        bench_metrics["ol_beta_solar_pre_b"] = ol_pre.get("solar", float("nan"))
+        bench_metrics["cl_beta_solar_post_b"] = cl_post.get("solar", float("nan"))
+        bench_metrics["ol_beta_solar_post_b"] = ol_post.get("solar", float("nan"))
 
         bias_pre = cl_beta_pre - ol_beta_pre
         bias_post = cl_beta_post - ol_beta_post
@@ -992,76 +1020,24 @@ class TestStep1B_WorkstreamB_FalsifyingTest:
 
     @staticmethod
     def _extract_cl_buffer(cl_arm) -> list[Observation]:
-        """Walk the FullStackResult to recover the CL observation buffer.
+        """Return the exact CL observation buffer the production WLS saw.
 
-        The bias_attribution runner stored the snapshot in a closure, so
-        we re-extract from the ArmResult's identifiability report which
-        was built from the same buffer (Phase 1e). Identifiability
-        report carries ``n_observations`` and ``feature_names``; the raw
-        observations live in the closed-loop arm's residuals report
-        which was also built from the same buffer.
-
-        If neither path exposes the raw obs, we fall back to running a
-        fresh Checkpoint snapshot — but that requires re-running the CL
-        arm. To avoid that cost, we use ``cl_arm.residuals.observations``
-        when available.
+        bias_attribution now exposes the snapshotted buffer on
+        ``ArmResult.observations`` (the same list it built the
+        IdentifiabilityReport from), so we use it directly. These carry
+        ``raw_readings`` — including model-input sensors like
+        ``sensor.solar`` — so Step 1B can replay solar as a real feature.
+        This replaced a history-reconstruction fallback that dropped
+        ``raw_readings`` entirely and therefore silently regressed without
+        solar.
         """
-        # The residuals report is built from the same buffer. If its API
-        # exposes the obs list, use it; otherwise we re-snapshot via the
-        # full_stack runner's history.
-        residuals = getattr(cl_arm, "residuals", None)
-        obs = getattr(residuals, "observations", None) if residuals is not None else None
-        if obs is None:
-            # Last-resort: synthesize a buffer-like list from the
-            # FullStackResult.history by reconstructing Observation
-            # entries. We need at minimum (room_rate, outdoor_temp_c,
-            # hp_setpoint, current_c, wall_time). The history fields cover
-            # these. This is approximate — the production buffer applies
-            # more nuanced eligibility and ordering than a raw history
-            # dump — but is sufficient for Step 1B's headline replay.
-            history = cl_arm.raw_full_stack.history
-            sim_epoch_ts = _SIM_EPOCH.timestamp()
-            tick_min_fallback = 15.0  # bias_attribution default
-            obs = []
-            for h in history:
-                if h.get("obs_admitted") is False:
-                    continue
-                # Recover wall_time. ``minute`` is recorded; sim_clock at
-                # that tick is (tick+1) × tick_min × 60.
-                tick_idx = h.get("tick", 0)
-                sim_clock = (tick_idx + 1) * tick_min_fallback * 60.0
-                # Use sensor_reading for current_c and recover room_rate
-                # from sequential history below.
-                obs.append(_history_to_observation(
-                    h,
-                    sim_epoch_ts=sim_epoch_ts,
-                    sim_clock=sim_clock,
-                ))
-        return obs
-
-
-def _history_to_observation(
-    h: dict, *, sim_epoch_ts: float, sim_clock: float
-) -> Observation:
-    """Convert a FullStackResult.history row into an Observation.
-
-    Approximate: history doesn't preserve every field the in-memory
-    buffer recorded, but covers the fields WLS uses for the base
-    regression (intercept, outdoor_delta, room_rate). Used only as a
-    fallback in Step 1B when the runtime buffer can't be recovered.
-    """
-    return Observation(
-        timestamp=sim_clock,
-        wall_time=sim_epoch_ts + sim_clock,
-        hp_setpoint=h.get("hp_setpoint"),
-        current_c=h.get("sensor_reading", h.get("room_temp")),
-        desired_c=h.get("effective_desired_c", h.get("desired", 20.0)),
-        effective_desired_c=h.get("effective_desired_c", h.get("desired", 20.0)),
-        outdoor_temp_c=h.get("outdoor"),
-        room_rate=h.get("room_rate", 0.0),
-        clamped=h.get("obs_clamped", False),
-        hp_contribution_uncertain=False,
-    )
+        obs = getattr(cl_arm, "observations", None)
+        if not obs:
+            raise RuntimeError(
+                "Closed-loop arm exposed no observation buffer — "
+                "bias_attribution must populate ArmResult.observations."
+            )
+        return list(obs)
 
 
 # ── Step 2A: Integrator-as-omitted-variable ──────────────────────────

@@ -137,6 +137,12 @@ class ArmResult:
     n_eligible_obs: int
     raw_full_stack: FullStackResult | None = None
     raw_open_loop: OpenLoopResult | None = None
+    # The exact observation set fed to this arm's WLS — the production CL
+    # buffer snapshot for the closed-loop arm, the probe observations for
+    # the open-loop arm. Carries raw_readings (incl. model-input sensors
+    # like solar), so downstream replays (e.g. Step 1B) can re-fit with the
+    # same features instead of lossily reconstructing from history.
+    observations: list[Observation] = field(default_factory=list)
 
 
 @dataclass
@@ -253,6 +259,7 @@ def run_bias_attribution(config: BiasAttributionConfig) -> BiasAttributionResult
         residuals=cl_residuals,
         n_eligible_obs=cl_id.n_observations,
         raw_full_stack=closed_loop_full,
+        observations=cl_observations,
     )
 
     # ── Open-loop arm: scripted setpoint ─────────────────────────────
@@ -314,6 +321,7 @@ def run_bias_attribution(config: BiasAttributionConfig) -> BiasAttributionResult
         residuals=ol_residuals,
         n_eligible_obs=ol_id.n_observations,
         raw_open_loop=open_loop_run,
+        observations=list(open_loop_run.observations),
     )
 
     # ── Compute bias ─────────────────────────────────────────────────
