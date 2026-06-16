@@ -9,6 +9,7 @@ from custom_components.tasmota_irhvac.pi.batch_learning import (
     DEFAULT_PRIOR_STD,
     MIN_FEATURE_VARIANCE,
     MAX_STEP_ABS,
+    _OUTDOOR_DELTA_COLD_START_TAU_S,
     DiversityAwareBuffer,
     HourlyResidualPattern,
     LagTauDiagnostic,
@@ -1310,6 +1311,120 @@ class TestConfigChangeResilience:
             assert result.beta_std_err[i] < 1.0, (
                 f"std_err[{i}] = {result.beta_std_err[i]} should be finite"
             )
+
+
+class TestFreezeTau:
+    """Tests for the opt-in ``freeze_tau`` seam on ``weighted_least_squares``.
+
+    ``freeze_tau`` pins the per-regressor auto-τ search to fixed values
+    while keeping the full ``detect_lag=True`` solve (EMA pre-filter + FWL
+    partialling). Added so a bootstrap variance estimator can hold τ fixed
+    across resamples — measuring coefficient stability rather than
+    τ-selection instability — without re-implementing the partialling solve
+    test-side. Production never passes it; it is purely additive.
+    """
+
+    @staticmethod
+    def _lagged_solar_obs(n_obs: int = 200, *, beta_solar: float = -3.0,
+                          beta_od: float = 0.3, tau_true: float = 7200.0):
+        """Build observations where solar drives the response through a
+        known EMA lag and outdoor_delta drives it instantaneously — so the
+        auto-τ search interior-accepts a solar τ (clean, non-degenerate)."""
+        import random
+        rng = random.Random(2024)
+        dt = 900.0
+        raw_solar = [
+            max(0.0, math.sin(2 * math.pi * i / 96)) + rng.gauss(0, 0.05)
+            for i in range(n_obs)
+        ]
+        lagged = [raw_solar[0]]
+        alpha = 1 - math.exp(-dt / tau_true)
+        for i in range(1, n_obs):
+            lagged.append(alpha * raw_solar[i] + (1 - alpha) * lagged[-1])
+        obs = []
+        for i in range(n_obs):
+            od = rng.uniform(0, 10)
+            offset = 1.5 + beta_od * od + beta_solar * lagged[i]
+            obs.append(Observation(
+                timestamp=float(i), wall_time=1713650000.0 + i * dt,
+                hp_setpoint=20.0 + offset + rng.gauss(0, 0.02),
+                current_c=20.0, desired_c=20.0,
+                outdoor_temp_c=20.0 + od, room_rate=0.005,
+                raw_readings={"sensor.solar": raw_solar[i]},
+                clamped=False,
+            ))
+        return obs
+
+    _FEATURE_ORDER = ["intercept", "outdoor_delta", "solar"]
+    _MODEL_INPUTS = [{"entity_id": "sensor.solar", "name": "solar"}]
+
+    def _fit(self, obs, *, detect_lag=True, freeze_tau=None):
+        return weighted_least_squares(
+            obs, n_features=3, feature_order=self._FEATURE_ORDER,
+            model_inputs=self._MODEL_INPUTS, detect_lag=detect_lag,
+            freeze_tau=freeze_tau,
+        )
+
+    def test_freeze_tau_pins_detected_tau_and_filters(self):
+        """A positive pinned τ is applied (no BIC search) and surfaces in
+        detected_tau; a different solar pin changes β_solar — the pinned
+        filter is load-bearing, not ignored."""
+        obs = self._lagged_solar_obs()
+        res_a = self._fit(obs, freeze_tau={"outdoor_delta": 3600.0, "solar": 7200.0})
+        res_b = self._fit(obs, freeze_tau={"outdoor_delta": 3600.0, "solar": 1800.0})
+        assert res_a is not None and res_b is not None
+        # Pinned τs surface in detected_tau exactly (no search jitter).
+        assert res_a.detected_tau["outdoor_delta"] == 3600.0
+        assert res_a.detected_tau["solar"] == 7200.0
+        assert res_b.detected_tau["solar"] == 1800.0
+        # Different solar filter τ → different β_solar.
+        assert res_a.beta_batch[2] != res_b.beta_batch[2]
+
+    def test_freeze_tau_zero_leaves_input_raw(self):
+        """A τ=0 pin for a model input leaves it raw and keeps it out of
+        detected_tau (mirrors a BIC-rejected input); outdoor_delta still
+        pinned."""
+        obs = self._lagged_solar_obs()
+        res = self._fit(obs, freeze_tau={"outdoor_delta": 3600.0, "solar": 0.0})
+        assert res is not None
+        assert res.detected_tau["outdoor_delta"] == 3600.0
+        assert "solar" not in res.detected_tau
+
+    def test_freeze_tau_reproduces_auto_fit(self):
+        """Pinning τ at the auto-detected values reproduces the auto
+        (search) fit to float precision — the property the seam exists for.
+        """
+        obs = self._lagged_solar_obs()
+        auto = self._fit(obs, detect_lag=True)
+        assert auto is not None
+        # Precondition: solar τ was interior-accepted (clean case).
+        assert "solar" in auto.detected_tau
+        pinned = {
+            "outdoor_delta": auto.detected_tau.get(
+                "outdoor_delta", _OUTDOOR_DELTA_COLD_START_TAU_S
+            ),
+            "solar": auto.detected_tau.get("solar", 0.0),
+        }
+        frozen = self._fit(obs, detect_lag=True, freeze_tau=pinned)
+        assert frozen is not None
+        for i in range(3):
+            assert abs(frozen.beta_batch[i] - auto.beta_batch[i]) < 1e-9, (
+                f"freeze_tau β[{i}]={frozen.beta_batch[i]} diverged from "
+                f"auto β[{i}]={auto.beta_batch[i]}"
+            )
+
+    def test_freeze_tau_ignored_when_detect_lag_false(self):
+        """freeze_tau is honored only inside the detect_lag path; with
+        detect_lag=False it has no effect (raw columns)."""
+        obs = self._lagged_solar_obs()
+        plain = self._fit(obs, detect_lag=False)
+        frozen = self._fit(
+            obs, detect_lag=False,
+            freeze_tau={"outdoor_delta": 3600.0, "solar": 7200.0},
+        )
+        assert plain is not None and frozen is not None
+        for i in range(3):
+            assert frozen.beta_batch[i] == plain.beta_batch[i]
 
 
 class TestObservationMetadata:

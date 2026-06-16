@@ -2527,6 +2527,7 @@ def weighted_least_squares(
     frozen_features: set[int] | None = None,
     detect_lag: bool = True,
     outdoor_delta_prior_tau: float | None = None,
+    freeze_tau: dict[str, float] | None = None,
     admission_outlier_multiplier: float = 5.0,
     use_uniform_weights: bool = True,  # B6: uniform weights re-enabled now
     # that the upstream gate (pi_controller.py:7327) is relaxed to admit
@@ -2548,6 +2549,22 @@ def weighted_least_squares(
     input by minimizing base-regression residuals.  Detected tau values
     are stored in ``BatchResult.detected_tau`` and used to pre-filter
     inputs for the main regression.
+
+    ``freeze_tau`` (opt-in test/replay seam; defaults None → no effect):
+    when a dict is supplied AND ``detect_lag`` is True, the per-regressor
+    BIC τ search is SKIPPED and the supplied τ values are applied instead
+    — ``freeze_tau["outdoor_delta"]`` for the base outdoor_delta column,
+    ``freeze_tau[<model_input name>]`` for each model input. The rest of
+    the auto-τ solve path (EMA pre-filtering into ``_filtered_cache`` and
+    the FWL partialling against filtered inputs) runs unchanged, so the
+    result is the post-A regression evaluated at a *pinned* τ rather than
+    a re-detected one. This lets callers (e.g. bootstrap variance
+    estimators) hold τ fixed across resamples so the measured spread
+    reflects coefficient stability, not τ-selection instability — without
+    re-implementing the partialling solve test-side. A missing key
+    defaults to the search's own fallback (cold-start τ for outdoor_delta;
+    raw/τ=0 for a model input). Production never passes this; it is purely
+    additive and does not alter behavior when None.
 
     Returns None if insufficient eligible observations.
     """
@@ -2724,13 +2741,6 @@ def weighted_least_squares(
             for o in base_eligible
         ]
         wall_times_od = [o.wall_time for o in base_eligible]
-        od_tau_result = _detect_optimal_tau(
-            base_eligible, y_base, w_base,
-            values_override=od_values,
-            base_X=X_base,
-            tod_cols=_tod_cols,
-            input_role="outdoor_delta",
-        )
         # Fallback τ for boundary_hit / BIC-failed / no-result cases.
         # Smoothed prior from earlier batches first (caller passes it
         # via outdoor_delta_prior_tau); cold-start 4h otherwise.  NEVER
@@ -2746,70 +2756,88 @@ def weighted_least_squares(
             else "cold-start (4h)"
         )
 
-        # Decide the τ to apply this batch.  Apply tau = 0 means raw od.
-        od_tau_applied: float = 0.0
-        if od_tau_result is not None:
-            detected_tau_diagnostics["outdoor_delta"] = od_tau_result
-            if od_tau_result.accepted and not od_tau_result.boundary_hit:
-                # Interior accept: a real identifiable τ.  Promote to
-                # `detected_tau` (the only path that updates the
-                # smoothed prior in pi_controller — anti-thrashing).
-                od_tau_applied = od_tau_result.tau
-                detected_tau["outdoor_delta"] = od_tau_result.tau
-                _LOGGER.info(
-                    "Lag-tau detection: outdoor_delta τ=%.0fs (%.0f min), "
-                    "R²_improvement=%.3f, β=%.3f, BIC gain=%.2f (>%.2f)",
-                    od_tau_result.tau, od_tau_result.tau / 60,
-                    od_tau_result.r2_improvement, od_tau_result.beta_at_tau,
-                    od_tau_result.bic_gain, od_tau_result.bic_threshold,
-                )
-            elif od_tau_result.accepted and od_tau_result.boundary_hit:
-                # Boundary_hit: rail at search ceiling.  Raue 2009 /
-                # Reynders 2014 / [[feedback_rails_are_diagnosis]]:
-                # data lacks information to identify τ_od in this
-                # regime.  Use the fallback (smoothed prior or 4h
-                # cold-start) rather than the rail value or τ=0 —
-                # τ=0 re-introduces the A1 asymmetry, and the rail
-                # value is non-identifiable.  The smoothed prior is
-                # NOT updated by this batch (it only updates on the
-                # interior-accept branch above), so persistent rails
-                # don't pollute the prior.
-                od_tau_applied = od_fallback_tau
-                _LOGGER.warning(
-                    "Lag-tau detection: outdoor_delta railed at search "
-                    "ceiling τ=%.0fs (non-identifiable in this regime per "
-                    "Forssell-Ljung / Reynders) — applying %s τ=%.0fs "
-                    "(%.1fh) for this batch; smoothed prior NOT updated.",
-                    od_tau_result.tau, od_fallback_source,
-                    od_tau_applied, od_tau_applied / 3600,
-                )
-            else:
-                # BIC failed (accepted=False): the τ sweep did not find
-                # a τ that beats τ=0 by the BIC margin.  This can be a
-                # genuinely flat residual landscape (no lag identifiable),
-                # or a low-information batch.  Apply the fallback so the
-                # form stays symmetric with solar / heat_source rather
-                # than silently reverting to τ=0; smoothed prior NOT
-                # updated (same anti-thrashing as boundary_hit).
-                od_tau_applied = od_fallback_tau
-                _LOGGER.info(
-                    "Lag-tau detection: outdoor_delta BIC-rejected "
-                    "(τ_opt=%.0fs, BIC gain=%.2f < %.2f) — applying %s "
-                    "τ=%.0fs (%.1fh) for this batch; smoothed prior NOT "
-                    "updated.",
-                    od_tau_result.tau_opt_raw, od_tau_result.bic_gain,
-                    od_tau_result.bic_threshold, od_fallback_source,
-                    od_tau_applied, od_tau_applied / 3600,
-                )
-        else:
-            # _detect_optimal_tau returned None (insufficient data or
-            # degenerate fit).  Same fallback policy.
-            od_tau_applied = od_fallback_tau
-            _LOGGER.info(
-                "Lag-tau detection: outdoor_delta sweep produced no "
-                "result — applying %s τ=%.0fs (%.1fh) for this batch.",
-                od_fallback_source, od_tau_applied, od_tau_applied / 3600,
+        if freeze_tau is not None:
+            # Frozen-τ seam: skip the BIC search; apply the caller-pinned
+            # τ (fallback when the key is absent).  Everything downstream
+            # (EMA filter + FWL partialling) runs unchanged, so this is the
+            # post-A regression evaluated at a *pinned* τ.
+            od_tau_applied: float = freeze_tau.get(
+                "outdoor_delta", od_fallback_tau
             )
+            if od_tau_applied > 0:
+                detected_tau["outdoor_delta"] = od_tau_applied
+        else:
+            od_tau_result = _detect_optimal_tau(
+                base_eligible, y_base, w_base,
+                values_override=od_values,
+                base_X=X_base,
+                tod_cols=_tod_cols,
+                input_role="outdoor_delta",
+            )
+            # Decide the τ to apply this batch.  Apply tau = 0 means raw od.
+            od_tau_applied = 0.0
+            if od_tau_result is not None:
+                detected_tau_diagnostics["outdoor_delta"] = od_tau_result
+                if od_tau_result.accepted and not od_tau_result.boundary_hit:
+                    # Interior accept: a real identifiable τ.  Promote to
+                    # `detected_tau` (the only path that updates the
+                    # smoothed prior in pi_controller — anti-thrashing).
+                    od_tau_applied = od_tau_result.tau
+                    detected_tau["outdoor_delta"] = od_tau_result.tau
+                    _LOGGER.info(
+                        "Lag-tau detection: outdoor_delta τ=%.0fs (%.0f min), "
+                        "R²_improvement=%.3f, β=%.3f, BIC gain=%.2f (>%.2f)",
+                        od_tau_result.tau, od_tau_result.tau / 60,
+                        od_tau_result.r2_improvement, od_tau_result.beta_at_tau,
+                        od_tau_result.bic_gain, od_tau_result.bic_threshold,
+                    )
+                elif od_tau_result.accepted and od_tau_result.boundary_hit:
+                    # Boundary_hit: rail at search ceiling.  Raue 2009 /
+                    # Reynders 2014 / [[feedback_rails_are_diagnosis]]:
+                    # data lacks information to identify τ_od in this
+                    # regime.  Use the fallback (smoothed prior or 4h
+                    # cold-start) rather than the rail value or τ=0 —
+                    # τ=0 re-introduces the A1 asymmetry, and the rail
+                    # value is non-identifiable.  The smoothed prior is
+                    # NOT updated by this batch (it only updates on the
+                    # interior-accept branch above), so persistent rails
+                    # don't pollute the prior.
+                    od_tau_applied = od_fallback_tau
+                    _LOGGER.warning(
+                        "Lag-tau detection: outdoor_delta railed at search "
+                        "ceiling τ=%.0fs (non-identifiable in this regime per "
+                        "Forssell-Ljung / Reynders) — applying %s τ=%.0fs "
+                        "(%.1fh) for this batch; smoothed prior NOT updated.",
+                        od_tau_result.tau, od_fallback_source,
+                        od_tau_applied, od_tau_applied / 3600,
+                    )
+                else:
+                    # BIC failed (accepted=False): the τ sweep did not find
+                    # a τ that beats τ=0 by the BIC margin.  This can be a
+                    # genuinely flat residual landscape (no lag identifiable),
+                    # or a low-information batch.  Apply the fallback so the
+                    # form stays symmetric with solar / heat_source rather
+                    # than silently reverting to τ=0; smoothed prior NOT
+                    # updated (same anti-thrashing as boundary_hit).
+                    od_tau_applied = od_fallback_tau
+                    _LOGGER.info(
+                        "Lag-tau detection: outdoor_delta BIC-rejected "
+                        "(τ_opt=%.0fs, BIC gain=%.2f < %.2f) — applying %s "
+                        "τ=%.0fs (%.1fh) for this batch; smoothed prior NOT "
+                        "updated.",
+                        od_tau_result.tau_opt_raw, od_tau_result.bic_gain,
+                        od_tau_result.bic_threshold, od_fallback_source,
+                        od_tau_applied, od_tau_applied / 3600,
+                    )
+            else:
+                # _detect_optimal_tau returned None (insufficient data or
+                # degenerate fit).  Same fallback policy.
+                od_tau_applied = od_fallback_tau
+                _LOGGER.info(
+                    "Lag-tau detection: outdoor_delta sweep produced no "
+                    "result — applying %s τ=%.0fs (%.1fh) for this batch.",
+                    od_fallback_source, od_tau_applied, od_tau_applied / 3600,
+                )
 
         # Apply the chosen τ to X_base (so subsequent τ searches see the
         # lagged outdoor_delta) and to _filtered_cache (Phase-3 main
@@ -2928,6 +2956,19 @@ def weighted_least_squares(
             if not entity_id:
                 continue
 
+            if freeze_tau is not None:
+                # Frozen-τ seam: skip the BIC search; pin this input's
+                # filter τ to the caller-supplied value (default 0 = raw,
+                # mirroring a BIC-rejected input).  Populate detected_tau
+                # for a positive pin so diagnostics/downstream see it.
+                filter_tau = freeze_tau.get(name, 0.0)
+                if filter_tau > 0:
+                    detected_tau[name] = filter_tau
+                _filtered_cache[entity_id] = _apply_retrospective_ema(
+                    base_eligible, entity_id, filter_tau,
+                )
+                continue
+
             tau_result = _detect_optimal_tau(
                 base_eligible, y_base, w_base,
                 entity_id=entity_id,
@@ -3018,7 +3059,10 @@ def weighted_least_squares(
     # scipy.optimize.minimize, out of scope here; see future_work prompt
     # for the open scope).  Empirical logging tells us how often the
     # re-pass would matter.
-    if detect_lag and od_tau_applied > 0 and m_inputs and _filtered_cache:
+    if (
+        detect_lag and freeze_tau is None
+        and od_tau_applied > 0 and m_inputs and _filtered_cache
+    ):
         additional_cols: list[list[float | None]] = []
         for feat_idx, m_input in enumerate(m_inputs):
             entity_id = input_entity_ids[feat_idx]

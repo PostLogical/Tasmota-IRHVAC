@@ -75,6 +75,7 @@ from typing import Any
 import pytest
 
 from custom_components.tasmota_irhvac.pi.batch_learning import (
+    _OUTDOOR_DELTA_COLD_START_TAU_S,
     BatchResult,
     Observation,
     weighted_least_squares,
@@ -207,11 +208,16 @@ def _wls_fit(
     detect_lag: bool,
     admission_outlier_multiplier: float,
     use_uniform_weights: bool,
+    freeze_tau: dict[str, float] | None = None,
 ) -> BatchResult:
     """Single source of truth for WLS invocation across the test suite.
 
     Raises if WLS returns None — every config we test is expected to have
     enough eligible observations on the configured scenario.
+
+    ``freeze_tau`` (opt-in) pins the auto-τ search to fixed values while
+    keeping the full detect_lag=True solve (filter + FWL partialling) —
+    used by Step 1A's post-A bootstrap to hold τ fixed across resamples.
     """
     result = weighted_least_squares(
         observations=observations,
@@ -220,6 +226,7 @@ def _wls_fit(
         model_inputs=model_inputs,
         min_observations=20,
         detect_lag=detect_lag,
+        freeze_tau=freeze_tau,
         admission_outlier_multiplier=admission_outlier_multiplier,
         use_uniform_weights=use_uniform_weights,
     )
@@ -247,6 +254,7 @@ def _bootstrap_beta(
     detect_lag: bool,
     n_replicates: int,
     seed: int,
+    freeze_tau: dict[str, float] | None = None,
 ) -> list[dict[str, float]]:
     """Bootstrap β estimates by resampling the observation buffer with
     replacement.
@@ -254,6 +262,10 @@ def _bootstrap_beta(
     Returns ``n_replicates`` β dicts (each keyed by feature name). Used by
     Step 1A to estimate var(β_solar) and var(β_outdoor) across sub-samples
     without re-running closed loop.
+
+    ``freeze_tau`` pins the auto-τ search to fixed values across every
+    resample (post-A bootstrap) so the measured spread reflects coefficient
+    stability, not τ-selection instability.
     """
     rng = random.Random(seed)
     n = len(observations)
@@ -268,6 +280,7 @@ def _bootstrap_beta(
                 detect_lag=detect_lag,
                 admission_outlier_multiplier=5.0,
                 use_uniform_weights=True,
+                freeze_tau=freeze_tau,
             )
         except RuntimeError:
             continue
@@ -714,6 +727,8 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
 
         # (b) Variance on β_solar from bootstrap replicates — separately
         # for pre-A and post-A so the comparison is apples-to-apples.
+        #
+        # Pre-A: raw columns, no auto-τ (detect_lag=False).
         boots_pre = _bootstrap_beta(
             observations=obs,
             feature_order=feature_order,
@@ -722,6 +737,49 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
             n_replicates=BOOTSTRAP_REPLICATES,
             seed=BOOTSTRAP_SEED,
         )
+        # Post-A: freeze A's auto-τ at the FULL-sample detected values and
+        # bootstrap through the SAME detect_lag=True solve (filter + FWL
+        # partialling) via the ``freeze_tau`` seam. Re-running the BIC τ
+        # search *per resample* would measure τ-SELECTION instability (BIC
+        # dropping solar on some resamples), not coefficient stability —
+        # Bug 1 in the Plan A handoff. ``post_a.detected_tau`` carries only
+        # interior-accepted τs; fall back to WLS's own applied-τ policy (4h
+        # cold-start for outdoor_delta, raw/τ=0 for a rejected model input)
+        # so the pinned τ equals what post-A actually applied.
+        tau_od_full = post_a.detected_tau.get(
+            "outdoor_delta", _OUTDOOR_DELTA_COLD_START_TAU_S
+        )
+        tau_solar_full = post_a.detected_tau.get("solar", 0.0)
+        frozen_tau = {"outdoor_delta": tau_od_full, "solar": tau_solar_full}
+        bench_metrics["bootstrap_tau_od_frozen_s"] = tau_od_full
+        bench_metrics["bootstrap_tau_solar_frozen_s"] = tau_solar_full
+        # Faithfulness check: the pinned-τ solve on the FULL sample must
+        # reproduce the post-A (auto-τ) point estimate — the freeze_tau seam
+        # keeps the identical FWL-partialling solve, so β should match to
+        # ~float precision. A material divergence means the pin is wrong.
+        frozen_full = _wls_fit(
+            observations=obs,
+            feature_order=feature_order,
+            model_inputs=_SOLAR_MODEL_INPUT_DICT,
+            detect_lag=True,
+            admission_outlier_multiplier=5.0,
+            use_uniform_weights=True,
+            freeze_tau=frozen_tau,
+        )
+        beta_frozen_full = _beta_named(frozen_full, feature_order)
+        bench_metrics["beta_solar_post_a"] = beta_post["solar"]
+        bench_metrics["beta_solar_frozen_full"] = beta_frozen_full["solar"]
+        bench_metrics["beta_outdoor_frozen_full"] = beta_frozen_full["outdoor_delta"]
+        # freeze_faithful_outdoor_abs_err documents that the pinned-τ solve
+        # reproduces post-A. On REAL weather it is 0.0 (bit-exact: same OD τ
+        # interior-accept, solar raw). On SYNTH it diverges because post-A is
+        # itself degenerate there — A's auto-τ rails BOTH regressors (OD →
+        # 4h fallback, solar → 8h ceiling) and holds solar (β_solar=0); the
+        # bootstrap of a held/knife-edge coefficient is intrinsically noisy.
+        # Per feedback_synthetic_vs_real_bench the verdict is read on REAL.
+        bench_metrics["freeze_faithful_outdoor_abs_err"] = abs(
+            beta_frozen_full["outdoor_delta"] - beta_post["outdoor_delta"]
+        )
         boots_post = _bootstrap_beta(
             observations=obs,
             feature_order=feature_order,
@@ -729,6 +787,7 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
             detect_lag=True,
             n_replicates=BOOTSTRAP_REPLICATES,
             seed=BOOTSTRAP_SEED,
+            freeze_tau=frozen_tau,
         )
         var_solar_pre = _variance([b["solar"] for b in boots_pre])
         var_solar_post = _variance([b["solar"] for b in boots_post])
@@ -760,6 +819,23 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
         # this as its own diagnostic so the failure message names the
         # right cause.
         bench_metrics["already_at_truth"] = 1.0 if max(err_pre, err_post) <= 0.001 else 0.0
+
+        # Guard against silent re-degeneration: with the τ frozen, at least
+        # one post-A resample must identify a non-zero β_solar. If every
+        # replicate zeroes solar, the frozen filter has made solar
+        # unidentifiable (e.g. collinear after EMA) and the variance
+        # comparison is once again meaningless — the very failure mode the
+        # freeze was meant to remove.
+        n_post_solar_nonzero = sum(
+            1 for b in boots_post if abs(b["solar"]) > 1e-9
+        )
+        bench_metrics["n_post_solar_nonzero"] = n_post_solar_nonzero
+        assert n_post_solar_nonzero >= 1, (
+            "Post-A bootstrap β_solar is zero on every replicate even with "
+            "τ frozen — solar is unidentifiable under the frozen filter; the "
+            "var(β_solar) comparison is degenerate. Inspect "
+            f"bootstrap_tau_solar_frozen_s ({tau_solar_full:.0f}s)."
+        )
 
         closer = err_post < err_pre
         less_variance = var_solar_post < var_solar_pre
