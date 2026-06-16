@@ -1974,6 +1974,79 @@ class TestBiasDecomposition:
         )
 
 
+class TestClOlBetaOutdoorAcrossWindows:
+    """Foundational check: does a stable closed-loop β_outdoor bias even
+    EXIST?
+
+    Every workstreams test compares β̂_outdoor to a fixed theoretical truth
+    (−1/(g·tau_env)), which is window/weather-fragile and may not be the
+    right reference (HP capacity derates over cold spells; closed-loop ID
+    has its own asymptote). This test sidesteps the reference entirely: it
+    measures the CONTROLLER-INDUCED bias directly as
+    ``β_outdoor(closed-loop) − β_outdoor(open-loop)``, re-fitting BOTH arms'
+    captured buffers with the SAME WLS config (detect_lag=False,
+    [intercept, outdoor_delta]) so only the closed-loop-vs-open-loop DATA
+    differs. Run across several real winter/shoulder windows.
+
+    Solar-free (no model_inputs → outdoor only). Reading:
+      * if CL−OL is small and sign-UNSTABLE across windows → there is no
+        β_outdoor bias to fix; the suite's premise collapses.
+      * if CL−OL is consistently nonzero with a STABLE sign → that is the
+        real, reference-free target.
+    Diagnostic — records, no assert.
+    """
+
+    # Heating-relevant real windows: 3 winters (2023/24/25) + 2 shoulders.
+    _WINDOWS = [
+        (10, "win23a"), (365, "win24typ"), (380, "win24b"),
+        (731, "win25deep"), (740, "win25b"),
+        (639, "fall24"), (820, "spring25"),
+    ]
+    _N_DAYS = 14
+
+    @staticmethod
+    def _refit_outdoor(observations: list[Observation]) -> float:
+        """Re-fit β_outdoor with a fixed config so the only difference
+        between arms is the data (CL vs OL), not the estimator."""
+        res = weighted_least_squares(
+            observations=observations, n_features=2,
+            feature_order=["intercept", "outdoor_delta"],
+            model_inputs=None, min_observations=20, detect_lag=False,
+            admission_outlier_multiplier=5.0, use_uniform_weights=True,
+        )
+        return res.beta_batch[1] if res is not None else float("nan")
+
+    def test_cl_ol_beta_outdoor_across_windows(self, bench_metrics):
+        diffs: list[float] = []
+        for start_day, label in self._WINDOWS:
+            outdoor_fn, _solar_fn, _max = windowed_real_weather(
+                start_day, self._N_DAYS)
+            config = BiasAttributionConfig(
+                n_days=self._N_DAYS, profile_name="standard_residential",
+                desired_c=20.5, mode="heat", noise_sigma=0.1, noise_seed=42,
+                tick_minutes=15.0, outdoor_schedule=outdoor_fn,
+            )
+            result = run_bias_attribution(config)
+            cl = self._refit_outdoor(result.closed_loop.observations)
+            ol = self._refit_outdoor(result.open_loop.observations)
+            diff = cl - ol
+            bench_metrics[f"cl_{label}"] = cl
+            bench_metrics[f"ol_{label}"] = ol
+            bench_metrics[f"diff_{label}"] = diff
+            diffs.append(diff)
+        finite = [d for d in diffs if d == d]  # drop NaN
+        n = len(finite)
+        mean = sum(finite) / n if n else float("nan")
+        bench_metrics["mean_cl_ol_diff"] = mean
+        bench_metrics["min_diff"] = min(finite) if finite else float("nan")
+        bench_metrics["max_diff"] = max(finite) if finite else float("nan")
+        bench_metrics["spread_diff"] = (
+            (max(finite) - min(finite)) if finite else float("nan"))
+        bench_metrics["n_positive"] = sum(1 for d in finite if d > 0)
+        bench_metrics["n_negative"] = sum(1 for d in finite if d < 0)
+        bench_metrics["n_windows"] = n
+
+
 # ── Diagnostics (answer pointed questions about the test results) ───────
 
 
