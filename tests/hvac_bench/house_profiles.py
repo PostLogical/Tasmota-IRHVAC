@@ -134,20 +134,32 @@ class HouseProfile2R2C:
 
     @property
     def true_seed(self) -> float:
-        """Physical FF seed from 2R2C steady-state.
+        """Physical FF seed = the 2R2C steady-state outdoor→offset gain.
 
-        Without τ_oe: 1 / (hp_gain × τ_env) (existing derivation).
+        Solve the 2R2C steady state with the air node held at setpoint
+        (HP active).  Two equations:
+          wall:  (T_a−T_w)/τ_wall + (T_out−T_w)/τ_oe = 0
+                 ⇒ T_w = (T_a/τ_wall + T_out/τ_oe)/(1/τ_wall + 1/τ_oe)
+          air:   g·(sp−T_a) + (T_w−T_a)/τ_couple − (T_a−T_out)/τ_env = 0
+        Differentiating sp w.r.t. T_out at fixed T_a gives the required FF
+        gain magnitude:
+            (1/τ_env + (1/τ_couple)·(1/τ_oe)/(1/τ_wall + 1/τ_oe)) / g
+        When τ_oe → ∞ (no direct wall→outdoor path) the wall term vanishes
+        and this reduces to the 1R1C value 1/(g·τ_env).
 
-        With τ_oe: wall steady state gives T_w = (T_a/τ_m + T_out/τ_oe) /
-        (1/τ_m + 1/τ_oe), but at full thermal equilibrium T_a = T_w (no
-        wall-air gradient drives net heat flow), which only holds when
-        τ_oe → ∞ OR T_a == T_out.  Approximate FF seed when τ_oe is set:
-        effective τ_env shortens by 1/τ_oe term (wall pulls T_a toward
-        T_out faster).  Use the existing 1/(g·τ_env) for backward
-        compatibility; the small correction is absorbed by the seed
-        delta in batch_learning.
+        NOTE (2026-06-16): previously this returned 1/(g·τ_env) even with
+        τ_oe set, calling the wall correction "small".  It is NOT small once
+        outdoor is routed through the wall — e.g. living_room (τ_oe=800)
+        differs by ~12% (−0.202 → −0.229).  That stale 1R1C truth made an
+        accurately-identified β_outdoor look ~16% biased.  Verified by
+        closed-form + numerical DC-gain agreement and the τ_oe=None limit.
         """
-        return 1.0 / (self.hp_gain * self.tau_env)
+        inv_tau_oe = (1.0 / self.tau_oe) if (self.tau_oe and self.tau_oe > 0) else 0.0
+        wall_term = (
+            (1.0 / self.tau_couple) * inv_tau_oe
+            / (1.0 / self.tau_wall + inv_tau_oe)
+        )
+        return (1.0 / self.tau_env + wall_term) / self.hp_gain
 
     @property
     def tau_wall(self) -> float:
