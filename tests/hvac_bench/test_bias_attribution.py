@@ -197,8 +197,13 @@ class TestBiasDirectionMatchesLiterature:
         cl = living_room_attribution.closed_loop.beta["outdoor_delta"]
         ol = living_room_attribution.open_loop.beta["outdoor_delta"]
         profile = PROFILES_2R2C["living_room"]
-        analytical_cl = -1.0 / (profile.hp_gain * profile.tau_env)
-        analytical_ol = -1.0 / (profile.hp_gain * profile.tau_env + 1.0)
+        # Use the 2R2C steady-state gain (profile.true_seed, tau_oe-aware)
+        # rather than the stale 1R1C -1/(g·tau_env). analytical_ol applies the
+        # closed→open-loop sensitivity factor: -s/(1+s) reduces to the legacy
+        # -1/(g·tau_env+1) when s = 1/(g·tau_env) (tau_oe=None).
+        s = profile.true_seed
+        analytical_cl = -s
+        analytical_ol = -s / (1.0 + s)
         bench_metrics["cl_beta"] = cl
         bench_metrics["ol_beta"] = ol
         bench_metrics["analytical_cl"] = analytical_cl
