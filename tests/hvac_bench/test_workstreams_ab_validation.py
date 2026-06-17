@@ -122,11 +122,18 @@ GATE_STRICT_THRESHOLD: float = 0.02   # °C/min (pre-B baseline)
 # Step 0
 STEP0_MIN_TRANSIENT_FRACTION: float = 0.15
 
-# Step 1A
-TRUTH_STD_RESIDENTIAL: float = -0.1667  # = -1/(0.10 × 60), closed-loop asymptote
-TRUTH_LIVING_ROOM: float = -0.2000      # = -1/(0.15 × 33.333)
-TRUTH_DRAFTY: float = -0.2222           # = -1/(0.15 × 30)
-TRUTH_WELL_INSULATED: float = -0.1000   # = -1/(0.05 × 200)
+# β_outdoor closed-loop truth.
+#
+# These are the 1R1C asymptotes (-1/(g·tau_env)).  They are CORRECT only for
+# 1R1C surrogates (tau_oe=None).  For the real 2R2C profiles (tau_oe set) the
+# DC gain is larger in magnitude — derive it from the profile via _truth_for()
+# / -profile.true_seed (the tau_oe-aware 2R2C steady-state gain, fixed in
+# 870d8d5).  TRUTH_STD_RESIDENTIAL is retained because Step 2B measures the
+# 1R1C *surrogate* against it (its true gain IS -0.1667 by construction).
+TRUTH_STD_RESIDENTIAL: float = -0.1667  # 1R1C surrogate truth = -1/(0.10 × 60)
+TRUTH_LIVING_ROOM: float = -0.2000      # 1R1C-only = -1/(0.15 × 33.333); 2R2C via _truth_for
+TRUTH_DRAFTY: float = -0.2222           # 1R1C-only = -1/(0.15 × 30); 2R2C via _truth_for
+TRUTH_WELL_INSULATED: float = -0.1000   # 1R1C-only = -1/(0.05 × 200); unused
 
 # Step 1B: pre-B bias_over_se reduction target (10%)
 STEP1B_BIAS_REDUCTION_FRACTION: float = 0.90
@@ -136,6 +143,21 @@ STEP2A_MIN_PROXIMITY_GAIN: float = 0.05
 
 # Step 2B: 1R1C bias ≤ 0.70× 2R2C bias = 30% smaller
 STEP2B_MAX_RATIO_1R1C_OVER_2R2C: float = 0.70
+
+
+def _resolve_profile(profile_name: str):
+    """Resolve a profile name the same way full_stack_runner does:
+    PROFILES_2R2C first, then PROFILES."""
+    return PROFILES_2R2C.get(profile_name) or PROFILES[profile_name]
+
+
+def _truth_for(profile_name: str) -> float:
+    """Closed-loop β_outdoor truth = -(2R2C steady-state DC gain).
+
+    Uses ``profile.true_seed`` (the tau_oe-aware 2R2C DC gain fixed in
+    870d8d5), negated because true_seed is a positive magnitude while the
+    β_outdoor truth is negative."""
+    return -_resolve_profile(profile_name).true_seed
 
 # Step 2C: β_storage spread (max/min) limit
 STEP2C_MAX_SPREAD_RATIO: float = 1.25
@@ -395,7 +417,8 @@ def std_resi_buffer(weather_mode) -> dict[str, Any]:
         )
     result, obs = _run_full_stack_capture(config)
     return {"config": config, "result": result, "observations": obs,
-            "weather_mode": weather_mode}
+            "weather_mode": weather_mode,
+            "profile": _resolve_profile("standard_residential")}
 
 
 @pytest.fixture(scope="module")
@@ -712,6 +735,12 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
           solar regression as theory predicts. A may be doing something
           other than what its docstring claims.
         """
+        # Truth re-baselined to the 2R2C DC gain (tau_oe-aware, 870d8d5).
+        # std_resi has tau_oe=1500 → true gain ~−0.193, not the 1R1C −0.167.
+        truth = -std_resi_buffer["profile"].true_seed
+        assert abs(truth - (-0.193)) < 0.005, (
+            f"truth sanity: got {truth:.4f}, expected ~−0.193"
+        )
         obs = std_resi_buffer["observations"]
         feature_order = ["intercept", "outdoor_delta", "solar"]
         # Pre-A: no auto-τ. Otherwise identical config.
@@ -736,8 +765,8 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
         beta_post = _beta_named(post_a, feature_order)
 
         # (a) Closeness on β_outdoor relative to closed-loop truth.
-        err_pre = abs(beta_pre["outdoor_delta"] - TRUTH_STD_RESIDENTIAL)
-        err_post = abs(beta_post["outdoor_delta"] - TRUTH_STD_RESIDENTIAL)
+        err_pre = abs(beta_pre["outdoor_delta"] - truth)
+        err_post = abs(beta_post["outdoor_delta"] - truth)
 
         # (b) Variance on β_solar from bootstrap replicates — separately
         # for pre-A and post-A so the comparison is apples-to-apples.
@@ -1203,8 +1232,10 @@ class TestStep2A_IntegratorOmittedVariable:
             )
         aug_beta = _beta_named(aug, feature_order_aug)
 
-        err_base = abs(base_beta["outdoor_delta"] - TRUTH_STD_RESIDENTIAL)
-        err_aug = abs(aug_beta["outdoor_delta"] - TRUTH_STD_RESIDENTIAL)
+        # Truth re-baselined to the 2R2C DC gain (tau_oe-aware, 870d8d5).
+        truth = -std_resi_buffer["profile"].true_seed
+        err_base = abs(base_beta["outdoor_delta"] - truth)
+        err_aug = abs(aug_beta["outdoor_delta"] - truth)
         proximity_gain = (
             (err_base - err_aug) / err_base if err_base > 0 else 0.0
         )
@@ -1295,8 +1326,14 @@ class TestStep2B_WallNodeOmittedVariable:
         beta_2r2c = _fit(std_resi_buffer["observations"])
         beta_1r1c = _fit(std_resi_1r1c_surrogate_buffer["observations"])
 
-        bias_2r2c = abs(beta_2r2c - TRUTH_STD_RESIDENTIAL)
-        bias_1r1c = abs(beta_1r1c - TRUTH_STD_RESIDENTIAL)
+        # Per-plant truth: the 2R2C plant (tau_oe=1500) and its 1R1C surrogate
+        # (tau_oe=None) have genuinely different DC gains. Measuring each β
+        # against its OWN truth isolates wall-node identification bias from the
+        # DC-gain difference (which is not a "bias").
+        truth_2r2c = -std_resi_buffer["profile"].true_seed   # ~−0.193
+        truth_1r1c = TRUTH_STD_RESIDENTIAL                    # −0.1667 (surrogate, tau_oe=None)
+        bias_2r2c = abs(beta_2r2c - truth_2r2c)
+        bias_1r1c = abs(beta_1r1c - truth_1r1c)
         ratio = bias_1r1c / bias_2r2c if bias_2r2c > 0 else float("inf")
 
         bench_metrics["beta_2r2c"] = beta_2r2c
@@ -1445,18 +1482,29 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
 
         beta_2r2c = _fit(std_resi_buffer["observations"])
         beta_corrected = _fit(obs_corr)
-        bias_2r2c = abs(beta_2r2c - TRUTH_STD_RESIDENTIAL)
-        bias_corrected = abs(beta_corrected - TRUTH_STD_RESIDENTIAL)
+        # Per-plant truth: 2R2C plant vs its corrected 1R1C surrogate
+        # (tau_oe=None, solar_wall_fraction=0 → true gain −0.1667).
+        truth_2r2c = -std_resi_buffer["profile"].true_seed   # ~−0.193
+        truth_corrected = TRUTH_STD_RESIDENTIAL              # −0.1667 (surrogate, tau_oe=None)
+        bias_2r2c = abs(beta_2r2c - truth_2r2c)
+        bias_corrected = abs(beta_corrected - truth_corrected)
         ratio = bias_corrected / bias_2r2c if bias_2r2c > 0 else float("inf")
         bench_metrics["beta_2r2c"] = beta_2r2c
         bench_metrics["beta_1r1c_corrected"] = beta_corrected
         bench_metrics["bias_2r2c"] = bias_2r2c
         bench_metrics["bias_1r1c_corrected"] = bias_corrected
         bench_metrics["bias_ratio_corrected"] = ratio
-        # No assertion. The previously-stored bench_metrics for the
-        # original Step 2B (broken surrogate) are kept for comparison:
-        #   * std_resi real (broken):     0.267
-        #   * std_resi synth (broken):    0.759
+        # Live assertion (promoted from recording-only): the corrected,
+        # truly-decoupled 1R1C surrogate must show ≥30% smaller β_outdoor
+        # bias than the 2R2C plant, each measured against its OWN per-plant
+        # truth. Prior broken-surrogate ratios (common-truth): real 0.267,
+        # synth 0.759.
+        assert ratio <= STEP2B_MAX_RATIO_1R1C_OVER_2R2C, (
+            f"corrected 1R1C bias ({bias_corrected:.4f}) is not at least 30% "
+            f"smaller than 2R2C bias ({bias_2r2c:.4f}); ratio = {ratio:.3f} "
+            f"(threshold ≤ {STEP2B_MAX_RATIO_1R1C_OVER_2R2C}). Wall dynamics "
+            "are not the primary β_outdoor bias contributor on this scenario."
+        )
 
 
 # ── Step 2C: β_storage stability ───────────────────────────────────────
@@ -1763,16 +1811,16 @@ class TestBiasDecomposition:
     load-bearing one — synth can mislead (feedback_synthetic_vs_real_bench).
     """
 
-    TRUTH = TRUTH_STD_RESIDENTIAL
+    TRUTH = _truth_for("standard_residential")
 
     # Profiles to sweep: (profile_name, closed-loop truth β_outdoor).
     # Spans thermal envelopes — tight std_resi, leaky living_room, leakier
     # drafty_bungalow — so the solar-OVB pattern can be checked across
     # different outdoor/solar dynamics, not just one house.
     _PROFILE_SWEEP = [
-        ("standard_residential", TRUTH_STD_RESIDENTIAL),
-        ("living_room", TRUTH_LIVING_ROOM),
-        ("drafty_bungalow", TRUTH_DRAFTY),
+        ("standard_residential", _truth_for("standard_residential")),
+        ("living_room", _truth_for("living_room")),
+        ("drafty_bungalow", _truth_for("drafty_bungalow")),
     ]
 
     @staticmethod
@@ -1892,8 +1940,8 @@ class TestBiasDecomposition:
 
     @pytest.mark.parametrize(
         "profile_name,truth",
-        [("standard_residential", TRUTH_STD_RESIDENTIAL),
-         ("drafty_bungalow", TRUTH_DRAFTY)],
+        [("standard_residential", _truth_for("standard_residential")),
+         ("drafty_bungalow", _truth_for("drafty_bungalow"))],
         ids=["std_resi", "drafty"],
     )
     def test_A_tau_salvage_sweep(self, bench_metrics, profile_name, truth):
@@ -1958,7 +2006,7 @@ class TestBiasDecomposition:
             obs_off=self._profile_buffer(
                 "standard_residential", weather_mode,
                 solar_off=True, n_days=self._LONG_N_DAYS),
-            truth=TRUTH_STD_RESIDENTIAL,
+            truth=_truth_for("standard_residential"),
         )
 
     def test_long_buffer_tau_sweep(self, bench_metrics, weather_mode):
@@ -1970,7 +2018,7 @@ class TestBiasDecomposition:
             self._profile_buffer(
                 "standard_residential", weather_mode,
                 solar_off=False, n_days=self._LONG_N_DAYS),
-            TRUTH_STD_RESIDENTIAL,
+            _truth_for("standard_residential"),
         )
 
 
