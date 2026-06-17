@@ -144,6 +144,16 @@ STEP2A_MIN_PROXIMITY_GAIN: float = 0.05
 # Step 2B: 1R1C bias ≤ 0.70× 2R2C bias = 30% smaller
 STEP2B_MAX_RATIO_1R1C_OVER_2R2C: float = 0.70
 
+# Buffer horizon for the std_resi-family fixtures.
+#
+# ToD (sin/cos) regressors partial out the diurnal cycle; 72h provides only
+# ~3 cycles of residual identification signal. 30 days provides broadband
+# real-weather variation needed for reliable coefficient identification.
+# (The auto-τ search rails on too-few cycles — see
+# TestBiasDecomposition._LONG_N_DAYS rationale.)  30 days also matches the
+# already-30d living_room_dual_arm fixture.
+_BENCH_N_DAYS: int = 30
+
 
 def _resolve_profile(profile_name: str):
     """Resolve a profile name the same way full_stack_runner does:
@@ -343,7 +353,7 @@ def _pearson_corr(xs: list[float], ys: list[float]) -> float:
 
 # ── Module-scoped fixtures ──────────────────────────────────────────────
 #
-# These are deliberately expensive (72h CL bench, 30d dual-arm). Module
+# These are deliberately expensive (30d CL bench, 30d dual-arm). Module
 # scope keeps the total suite cost bounded; each test below selects which
 # fixture it consumes so independence is preserved.
 #
@@ -378,17 +388,17 @@ def _real_weather_schedules(n_days: int) -> tuple:
 
 @pytest.fixture(scope="module")
 def std_resi_buffer(weather_mode) -> dict[str, Any]:
-    """72-hour CL bench on standard_residential with solar as a WLS
+    """30-day CL bench on standard_residential with solar as a WLS
     regressor.
 
     synth mode: diurnal_solar + sinusoidal outdoor (sunny days correlated
     with warmer outdoor — Step 1A's OD/solar FWL premise).
-    real mode: WINTER_TYPICAL 3-day window (2024-01-01) from the multi-
+    real mode: WINTER_TYPICAL 30-day window (2024-01-01) from the multi-
     year NE Open-Meteo CSV.
 
     Used by Steps 1A, 2A, 2C.
     """
-    n_days = 3
+    n_days = _BENCH_N_DAYS
     if weather_mode == "real":
         outdoor_fn, solar_fn = _real_weather_schedules(n_days)
         config = FullStackConfig(
@@ -476,7 +486,7 @@ def living_room_dual_arm(weather_mode) -> Any:
 
 @pytest.fixture(scope="module")
 def std_resi_1r1c_surrogate_buffer(weather_mode) -> dict[str, Any]:
-    """72-hour CL bench on a 1R1C surrogate of standard_residential.
+    """30-day CL bench on a 1R1C surrogate of standard_residential.
 
     Constructed by injecting a degenerate 2R2C profile (tau_couple = 1e9,
     mass_ratio = 1.0, tau_oe = None) so the wall node is thermally isolated
@@ -502,7 +512,7 @@ def std_resi_1r1c_surrogate_buffer(weather_mode) -> dict[str, Any]:
     key = "_test_std_resi_1r1c_surrogate"
     PROFILES[key] = surrogate
     try:
-        n_days = 3
+        n_days = _BENCH_N_DAYS
         if weather_mode == "real":
             outdoor_fn, solar_fn = _real_weather_schedules(n_days)
             config = FullStackConfig(
@@ -538,14 +548,14 @@ def std_resi_1r1c_surrogate_buffer(weather_mode) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def std_resi_zero_solar_buffer() -> dict[str, Any]:
-    """72-hour CL bench on standard_residential with solar = 0 everywhere.
+    """30-day CL bench on standard_residential with solar = 0 everywhere.
 
     Used by Step 3A. The thermal model still receives outdoor diurnal
     forcing, but solar input is constant zero — so any difference in
     β_outdoor pre-A vs post-A on this buffer cannot be FWL contamination.
     """
     config = FullStackConfig(
-        n_days=3,
+        n_days=_BENCH_N_DAYS,
         profile_name="standard_residential",
         outdoor_base_c=-2.0,
         outdoor_diurnal_c=8.0,
@@ -616,7 +626,7 @@ class TestStep0_GateVerification:
         self, bench_metrics, std_resi_buffer
     ):
         """Hypothesis: with the upstream gate at 0.10, the WLS buffer
-        captured during a 72h bench contains at least 15% transient
+        captured during a 30-day bench contains at least 15% transient
         observations (|room_rate| > 0.02).
 
         Pre-condition: the buffer must be non-empty.
@@ -700,7 +710,7 @@ class TestStep1A_WorkstreamA_FalsifyingTest:
         has nothing to correct and a null result is uninformative.
 
         Pass: |corr(outdoor, solar_proxy)| > 0.30 (well above noise on
-        a 72h diurnal-forcing sample). This is a sanity check on the
+        a 30-day diurnal-forcing sample). This is a sanity check on the
         scenario, not on Workstream A.
         """
         obs = std_resi_buffer["observations"]
@@ -1369,7 +1379,7 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
     This class is the corrected measurement: the surrogate ALSO sets
     ``solar_wall_fraction=0.0`` so the wall is truly decoupled. Pre-test
     direct wall_temp verification confirms range = 0 °C across the
-    72-h run. The original Step 2B's test and stored baseline are
+    30-day run. The original Step 2B's test and stored baseline are
     intentionally left unchanged.
     """
 
@@ -1392,7 +1402,7 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
         self, bench_metrics, weather_mode
     ):
         """Direct measurement: with the corrected surrogate, wall_temp
-        must stay within 0.05 °C across the full 72-h run. This is the
+        must stay within 0.05 °C across the full 30-day run. This is the
         pre-condition for the bias-ratio re-measurement below to be
         meaningful.
         """
@@ -1401,9 +1411,9 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
         PROFILES[key] = self._make_corrected_surrogate(parent)
         try:
             if weather_mode == "real":
-                outdoor_fn, solar_fn = _real_weather_schedules(3)
+                outdoor_fn, solar_fn = _real_weather_schedules(_BENCH_N_DAYS)
                 config = FullStackConfig(
-                    n_days=3, profile_name=key, desired_c=20.5,
+                    n_days=_BENCH_N_DAYS, profile_name=key, desired_c=20.5,
                     mode="heat", noise_sigma=0.1, noise_seed=42,
                     outdoor_schedule=outdoor_fn,
                     model_inputs=[_build_solar_model_input(
@@ -1412,7 +1422,7 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
                 )
             else:
                 config = FullStackConfig(
-                    n_days=3, profile_name=key,
+                    n_days=_BENCH_N_DAYS, profile_name=key,
                     outdoor_base_c=-2.0, outdoor_diurnal_c=8.0,
                     desired_c=20.5, mode="heat", noise_sigma=0.1,
                     noise_seed=42,
@@ -1429,7 +1439,7 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
         bench_metrics["wall_temp_range"] = wall_range
         assert wall_range < 0.05, (
             f"corrected surrogate wall_temp range = {wall_range:.4f}°C "
-            "over 72h; structural decoupling failed."
+            "over 30 days; structural decoupling failed."
         )
 
     def test_corrected_bias_ratio(
@@ -1446,9 +1456,9 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
         PROFILES[key] = self._make_corrected_surrogate(parent)
         try:
             if weather_mode == "real":
-                outdoor_fn, solar_fn = _real_weather_schedules(3)
+                outdoor_fn, solar_fn = _real_weather_schedules(_BENCH_N_DAYS)
                 config = FullStackConfig(
-                    n_days=3, profile_name=key, desired_c=20.5,
+                    n_days=_BENCH_N_DAYS, profile_name=key, desired_c=20.5,
                     mode="heat", noise_sigma=0.1, noise_seed=42,
                     outdoor_schedule=outdoor_fn,
                     model_inputs=[_build_solar_model_input(
@@ -1457,7 +1467,7 @@ class TestStep2B_WallNodeOV_CorrectedSurrogate:
                 )
             else:
                 config = FullStackConfig(
-                    n_days=3, profile_name=key,
+                    n_days=_BENCH_N_DAYS, profile_name=key,
                     outdoor_base_c=-2.0, outdoor_diurnal_c=8.0,
                     desired_c=20.5, mode="heat", noise_sigma=0.1,
                     noise_seed=42,
@@ -1826,7 +1836,7 @@ class TestBiasDecomposition:
     @staticmethod
     def _profile_buffer(
         profile_name: str, weather_mode: str, *, solar_off: bool,
-        n_days: int = 3,
+        n_days: int = _BENCH_N_DAYS,
     ) -> list[Observation]:
         """``n_days``-long std-config CL run for ``profile_name``.
         ``solar_off`` pins the solar schedule to zero (cell 1); otherwise
@@ -1965,7 +1975,7 @@ class TestBiasDecomposition:
     @staticmethod
     def _tau_sweep(bench_metrics, obs, truth):
         """Sweep τ_od (freeze_tau, solar raw) and record β_outdoor bias at
-        each, plus the bias-minimising τ. Shared by the 72h and long-buffer
+        each, plus the bias-minimising τ. Shared by the salvage and long-buffer
         sweeps."""
         taus = [0.0, 1800.0, 3600.0, 4500.0, 7200.0, 14400.0, 22500.0, 28800.0]
         FO3 = ["intercept", "outdoor_delta", "solar"]
@@ -1986,12 +1996,14 @@ class TestBiasDecomposition:
         bench_metrics["raw_tau0_bias"] = bench_metrics["tau0_bias"]
 
     # ── Long-buffer re-investigation (solar τ id needs many diurnal cycles) ──
-    # 72h = 3 cycles is too few to identify solar's wall-mediated lag (τ_solar
+    # Originally a separate 30-day re-run because the base fixtures were only
+    # 72h (3 cycles) — too few to identify solar's wall-mediated lag (τ_solar
     # rails). std_resi tau_wall = tau_couple × mass_ratio = 75 × 5 = 375 min =
     # 6.25h, so the EXPECTED slow lag for BOTH outdoor_delta and solar is
-    # ~6.25h. These tests re-run on 30 days (~30 cycles) to see whether solar
-    # identifies and whether the τ_od/β_outdoor picture holds with real power.
-    _LONG_N_DAYS = 30
+    # ~6.25h.  NOTE: the base std_resi-family fixtures are now also 30 days
+    # (_BENCH_N_DAYS), so these long-buffer tests are no longer a distinct
+    # horizon — kept for continuity/redundancy; candidates for consolidation.
+    _LONG_N_DAYS = _BENCH_N_DAYS
 
     def test_long_buffer_decomposition(self, bench_metrics, weather_mode):
         """30-day std_resi decomposition. Records the 4 cells AND the τ_od /
@@ -2303,7 +2315,7 @@ class TestDiagnostics:
         constant so it never responds to forcing.
 
         Pass criterion (loose): wall-temp range < 0.05 °C over the full
-        72h run. If this holds, the degenerate-2R2C is numerically
+        30-day run. If this holds, the degenerate-2R2C is numerically
         equivalent to a true 1R1C plant for the air dynamics.
         """
         history = std_resi_1r1c_surrogate_buffer["result"].history
