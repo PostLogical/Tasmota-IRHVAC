@@ -323,15 +323,24 @@ class TestLargeOffsetConvergence:
     @pytest.mark.slow
     @pytest.mark.parametrize("offset", [
         pytest.param(2.0, marks=pytest.mark.xfail(
-            reason="Boundary convergence stalls under post-A WLS β bias "
-            "(future_work #152) — boundary_updates and cal_max don't reach "
-            "thresholds because biased β prevents the boundary-learning "
-            "feedback loop from converging cleanly. Workstream B target.",
+            reason="Boundary convergence stalls under post-A WLS β bias — "
+            "boundary_updates and cal_max don't reach thresholds because biased "
+            "β prevents the boundary-learning feedback loop from converging "
+            "cleanly. Workstream B (the dT/dt storage regressor) was the "
+            "candidate remedy but was removed without delivering; the stall "
+            "persists. HYPOTHESIS (unconfirmed): this may be a short-horizon "
+            "synthetic artifact — β_outdoor is ~1-2% accurate at production "
+            "horizons (see archived future_work #152), so short buffers + stale "
+            "truth could explain the apparent bias; not established as the sole "
+            "cause. Kept strict to catch real regression.",
             strict=True,
         ), id="offset_2"),
         pytest.param(3.0, marks=pytest.mark.xfail(
-            reason="Same as offset_2 — larger offset, same WLS-β-bias mechanism "
-            "(future_work #152). Workstream B target.",
+            reason="Same as offset_2 — larger offset, same WLS-β-bias mechanism. "
+            "Workstream B was evaluated and removed without delivering; "
+            "HYPOTHESIS (unconfirmed): possible short-horizon synthetic artifact "
+            "rather than a production bias (see archived future_work #152). "
+            "Kept strict to catch real regression.",
             strict=True,
         ), id="offset_3"),
     ])

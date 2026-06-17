@@ -415,9 +415,16 @@ class TestBunkroomSlowLearner:
         "per 5-day window) as FF over-predicts more aggressively. Root "
         "cause: integral wind-up during transients gets baked into β "
         "because the WLS regression has no storage term (`dT/dt`) to "
-        "account for thermal capacitance. Workstream B (wls-storage-term) "
-        "adds this term to the regression — should resolve. Same "
-        "mechanism in [[test_reversals_decrease_over_time[drafty_bungalow]]].",
+        "account for thermal capacitance. Workstream B (the dT/dt storage "
+        "regressor) was evaluated as the candidate remedy and removed "
+        "without delivering; the failure persists with B gone. HYPOTHESIS "
+        "(unconfirmed): this may be a short-horizon synthetic artifact "
+        "rather than a real defect — β_outdoor is ~1-2% accurate at "
+        "production identification horizons (30-day real weather; see "
+        "archived future_work #152), so short buffers + stale truth could "
+        "explain the apparent bias here. Not established as the sole cause: "
+        "test-specific config or the passive-regime identifiability floor "
+        "may also contribute. Kept strict to catch real regression.",
         strict=True,
     )
     def test_no_runaway_overshoot(self, bench_metrics, num_regression,
@@ -450,22 +457,12 @@ class TestQFeedbackConvergence:
     correct quantized setpoint.
     """
 
+    # drafty_bungalow passes legitimately (reversals 9/10/10, avg 9.67 < 20):
+    # the runaway predicted by the old xfail (26→30→35) does not occur at
+    # current baselines.  The Workstream-B-resolves xfail was stale and was
+    # dropped when B (the dT/dt storage regressor) was removed.
     @pytest.mark.parametrize("profile_name", [
-        pytest.param(
-            "drafty_bungalow",
-            marks=pytest.mark.xfail(
-                reason="v3 drafty_bungalow: WLS converges to β_outdoor "
-                "biased +9.7% more negative than truth (-0.244 vs -0.222), "
-                "causing FF to over-predict; reversals INCREASE over weeks "
-                "(26→30→35) instead of decreasing. Same root cause as "
-                "[[TestBunkroomSlowLearner.test_no_runaway_overshoot]] — "
-                "integral wind-up baked into β because WLS regression "
-                "lacks a storage term. Workstream B (wls-storage-term) "
-                "adds `dT/dt` to account for thermal capacitance — should "
-                "resolve.",
-                strict=True,
-            ),
-        ),
+        "drafty_bungalow",
         "standard_residential",
         "well_insulated",
     ])
@@ -677,7 +674,13 @@ class TestConvergenceToTruth:
         reason="Convergence-speed monotonicity broken by WLS β bias under post-A "
         "regime — worse seeds don't take strictly longer because the biased "
         "convergence point doesn't reflect seed quality cleanly. Workstream B's "
-        "storage term should restore monotonic convergence (future_work #152).",
+        "dT/dt storage term was the candidate remedy but was removed without "
+        "delivering; the failure persists. HYPOTHESIS (unconfirmed): this may be "
+        "a short-horizon synthetic artifact — β_outdoor is ~1-2% accurate at "
+        "production horizons (see archived future_work #152), so short buffers + "
+        "stale truth could explain the apparent bias; not established as the "
+        "sole cause (passive-regime identifiability floor may also contribute). "
+        "Kept strict to catch real regression.",
         strict=True,
     )
     def test_worse_seeds_take_longer(self, bench_metrics, num_regression, seed_results):

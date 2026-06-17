@@ -471,10 +471,16 @@ class TestSeasonalConvergence:
         )
 
     @pytest.mark.xfail(
-        reason="β_solar spread across seasons widens under post-A WLS β bias "
-        "(future_work #152) — biased outdoor_delta β leaves more residual that "
-        "gets attributed to solar, season-by-season. Workstream B's storage "
-        "term should reduce the bias and tighten cross-season agreement.",
+        reason="β_solar spread across seasons widens under post-A WLS β bias — "
+        "biased outdoor_delta β leaves more residual that gets attributed to "
+        "solar, season-by-season. Workstream B's dT/dt storage term was the "
+        "candidate remedy but was removed without delivering; the spread "
+        "persists. HYPOTHESIS (unconfirmed): this may be a short-horizon "
+        "synthetic artifact — β_outdoor is ~1-2% accurate at production horizons "
+        "(see archived future_work #152), so short buffers + stale truth could "
+        "explain the apparent bias; not established as the sole cause (season-"
+        "dependent solar identifiability may also contribute). Kept strict to "
+        "catch real regression.",
         strict=True,
     )
     def test_cross_season_solar_agreement(self, bench_metrics, num_regression, seasonal_results):

@@ -734,18 +734,6 @@ class PIController:
                 scale=float(m_input.get("typical_value", 0.5)),
                 frozen_at_init=True,
             ))
-        # Workstream B: room_rate (dT/dt) as a thermal-storage regressor.
-        # Seed=0 (no prior — capacity isn't known a priori), unclamped, scale=0.01
-        # (typical |room_rate| during transients ~0.01-0.05 °C/min), frozen at
-        # cold start. β is the coefficient on dT/dt: by the B1.5 heat-balance
-        # ODE (hp_setpoint − T_room = (C/k)·dT/dt + (UA/k)·outdoor_delta + Σ Q_i/k)
-        # it equals C/k > 0, so it should converge positive (observed ≈ +1.85).
-        # See future_work #152 and batch_learning.py "Workstream B1.5".
-        specs.append(FeatureSpec(
-            name="room_rate", role="storage",
-            seed_heat=0.0, seed_cool=0.0,
-            clamp=None, scale=0.01, frozen_at_init=True,
-        ))
         # Time-of-day sinusoidal features: automatic diurnal decorrelation.
         # Seeds=0 (no directional prior — direction depends on orientation/
         # schedule), unclamped, scale=0.7 (σ of sin/cos over 24h = 1/√2),
@@ -1034,13 +1022,22 @@ class PIController:
         # Room temperature rate of change tracking (°C/min)
         self._room_temp_history: list[tuple[float, float]] = []  # [(monotonic_time, temp_c), ...]
         self._room_temp_rate: float = 0.0  # °C/min, updated each tick
-        # Workstream B: upstream WLS-buffer admission gate. Observations with
-        # |room_rate| above this threshold are rejected before buffer admission.
-        # Pre-B value 0.02 = equilibrium-only admission. Now relaxed to 0.10
-        # (5× pre-B) so transients enter the buffer — required for B1.5's
-        # storage term to have observations with meaningful dT/dt variation.
-        # Without this relaxation, B5's fit-time filter relaxation was a no-op
-        # because the buffer itself was pre-filtered.
+        # Upstream WLS-buffer admission gate: observations whose |room_rate|
+        # exceeds this threshold are rejected before buffer admission.
+        # History: pre-B value was 0.02 (equilibrium-only). Workstream B5
+        # relaxed it to 0.10 (5×) so transients would enter the buffer to feed
+        # the β_storage (dT/dt) regressor. That regressor has since been
+        # removed, so the gate no longer feeds a storage term — it now trades
+        # observation quantity against disturbance-contamination quality.
+        # Kept at 0.10 (not reverted to 0.02): a clean-weather production-path
+        # A/B (β_storage removed, 21-day, seed 42) found β_outdoor bias
+        # marginally *lower* at 0.10 across all three QUICK_PROFILES (Δ ~3-4e-4,
+        # near the noise floor) with mixed, non-directional comfort/reversal
+        # effects — the fit-time Huber/outlier filter handles transient quality,
+        # so the extra observations at 0.10 marginally help β identification.
+        # Under evaluation pending characterization under realistic disturbances
+        # (window/door/occupant loads that may correlate with a regressor) —
+        # see future_work #159.
         self._wls_admission_rate_threshold: float = 0.10
 
         # ── Tick-first contract state ───────────────────────────────
@@ -1275,7 +1272,7 @@ class PIController:
                 and self._inputs.outdoor_temp is not None and desired_c is not None):
             is_heating = e._attr_hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL, None)
             outdoor_delta = self._inputs.outdoor_temp - desired_c
-            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time(), room_rate=self._room_temp_rate)
+            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
             rls = self._rls_heat if is_heating else self._rls_cool
             self._ff_offset = rls.predict(x)
 
@@ -1814,7 +1811,6 @@ class PIController:
                 outdoor_delta = self._inputs.outdoor_temp - desired_c_now
                 bumpless_x = self._inputs.build_feature_vector(
                     outdoor_delta, wall_time=time.time(),
-                    room_rate=self._room_temp_rate,
                 )
                 seeds_now = self._heat_seeds if is_heating else self._cool_seeds
                 seed_offset = sum(s * xi for s, xi in zip(seeds_now, bumpless_x))
@@ -5883,7 +5879,7 @@ class PIController:
         if self._pi_ff_enabled and self._inputs.outdoor_temp is not None:
             outdoor_delta = self._inputs.outdoor_temp - desired_c
             self._read_model_input_values()
-            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time(), room_rate=self._room_temp_rate)
+            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
             rls = self._rls_heat if is_heating else self._rls_cool
             self._ff_offset = rls.predict(x)
         elif not self._pi_ff_enabled:
@@ -6394,7 +6390,7 @@ class PIController:
             outdoor_delta = self._inputs.outdoor_temp - desired_c
 
             # Build feature vector and predict FF offset via RLS model
-            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time(), room_rate=self._room_temp_rate)
+            x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
             seeds = self._heat_seeds if is_heating else self._cool_seeds
 
             # Blend seed prediction with learned prediction based on data seen.

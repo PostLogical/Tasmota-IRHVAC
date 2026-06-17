@@ -3,7 +3,6 @@
   "condition_number": null,
   "ff_confidence": 1.0,
   "frozen_features": [
-    "room_rate",
     "sin_hour",
     "cos_hour"
   ],

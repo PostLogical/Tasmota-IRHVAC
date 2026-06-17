@@ -967,7 +967,7 @@ class TestFeatureLayoutCanary:
         pi = FakePIEntity(_make_config_with_inputs(n_inputs=2))._pi
         assert pi._inputs.build_feature_names() == [
             "intercept", "outdoor_delta", "input_0", "input_1",
-            "room_rate", "sin_hour", "cos_hour",
+            "sin_hour", "cos_hour",
         ]
 
 
@@ -1456,46 +1456,6 @@ class TestFeatureUnlockEndToEnd:
         # Feature should now be unfrozen
         assert not pi._rls_heat.frozen[2], (
             "Feature should have been unlocked by batch analysis"
-        )
-
-    def test_room_rate_unlocks_with_storage_signal(self):
-        """room_rate (the C·dT/dt storage regressor) unlocks frozen→active
-        when the data carries an identifiable storage coefficient.
-
-        Companion to test_feature_unlocks_after_batch: that one guards model
-        inputs (which the frozen_features layout bug had blocked entirely);
-        this one guards the base room_rate regressor.  Index derived from the
-        layout, not hardcoded (see TestFeatureLayoutCanary).
-        """
-        # n_inputs=1 → room_rate sits at production index 3 but WLS-internal
-        # index 2 (a swapped position), so this also guards the output remap:
-        # the unlock gate must read room_rate's std_err, not input_0's.
-        config = _make_config_with_inputs(n_inputs=1)
-        entity = FakePIEntity(config)
-        pi = entity._pi
-        rr_idx = pi._inputs.build_feature_names().index("room_rate")
-        assert pi._rls_heat.frozen[rr_idx]  # frozen_at_init
-
-        base_time = 1736935200.0
-        for i in range(40):
-            od = float(i % 10)
-            # input_0 = 0 (no variance → held), so room_rate is the only
-            # staged feature with signal.  room_rate carries a real storage
-            # coefficient (β=3.0 ≠ seed 0), varied independently of
-            # outdoor_delta within the admission band (|rate| < 5×0.02) and
-            # smoothly so the EMA filter preserves it.
-            rr = 0.05 * math.sin(i * 0.4)
-            sp = 22.0 + 0.3 * od + 3.0 * rr
-            pi._observation_buffer_heat.add(_make_obs(
-                [1.0, od, 0.0], sp=sp, cur=20.0, rate=rr,
-                wall_time=base_time + i * 2160.0,  # 36 min apart → spans 24h
-            ))
-
-        pi._entity._attr_hvac_mode = HVACMode.HEAT
-        pi._run_batch_analysis()
-
-        assert not pi._rls_heat.frozen[rr_idx], (
-            "room_rate should unlock once its storage coefficient is identifiable"
         )
 
     def test_feature_stays_frozen_no_data(self):

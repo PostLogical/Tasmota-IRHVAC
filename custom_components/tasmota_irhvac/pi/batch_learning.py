@@ -519,23 +519,17 @@ def build_feature_vector_from_raw(
 
     od_raw = obs.outdoor_temp_c - obs.regressor_reference
     od_override: float | None = None
-    rr_override: float | None = None
     od_lagged_override: float | None = None
     if filtered_overrides is not None:
         od_override = filtered_overrides.get("outdoor_delta")
-        rr_override = filtered_overrides.get("room_rate")
         # C-v2 orthogonal-lagged column: high-pass of raw outdoor temp at
         # A1's τ. Populated by WLS post-A1 (after τ_A is determined); when
         # absent (e.g. A1 didn't run, or feature_order doesn't include it)
         # this defaults to 0.0 — variance-0 column → ridge-only β ≈ 0.
         od_lagged_override = filtered_overrides.get("outdoor_delta_lagged")
-    # B1: room_rate as a regressor. Captures thermal storage (C·dT/dt) so the
-    # integral wind-up during transients doesn't get baked into outdoor_delta β.
-    # See [[lively-greeting-lightning]] Workstream B + future_work #152.
     features: dict[str, float] = {
         "intercept": 1.0,
         "outdoor_delta": od_override if od_override is not None else od_raw,
-        "room_rate": rr_override if rr_override is not None else obs.room_rate,
         "outdoor_delta_lagged": (
             od_lagged_override if od_lagged_override is not None else 0.0
         ),
@@ -630,17 +624,6 @@ _TAU_BOUNDARY_FRACTION = 0.05
 # Minimum detectable tau (seconds).  Lags shorter than observation
 # spacing (~15 min) are indistinguishable from noise — snap to 0.
 _TAU_MIN_MEANINGFUL = 600.0  # 10 minutes
-
-# Workstream B3: cadence-derived EMA τ for room_rate (dT/dt) noise reduction.
-# Differentiation (T1-T0)/dt amplifies sensor noise; a light EMA on the
-# differentiated signal recovers SNR without smearing thermal events. NOT
-# plant-dynamics lag — the room is already the integrator, lag from physics
-# lives upstream. τ = 2× typical production tick cadence (~3 min) → 360s
-# (6 min): long enough to attenuate one-sample noise spikes, short enough
-# not to smear 20-min thermal events. Hard-coded for now; deployment-cadence
-# scaling deferred. NOT auto-τ via BIC sweep — BIC on a derivative of an
-# integrator is ill-posed (degenerate transfer-function search).
-_DTDT_FILTER_TAU_S = 360.0
 
 # Cold-start τ for outdoor_delta when no prior smoothed estimate exists
 # and the BIC sweep on this batch did not produce an interior accept
@@ -2615,14 +2598,6 @@ def weighted_least_squares(
     else:
         w_base = [1.0 / (1.0 + (o.room_rate / room_rate_threshold) ** 2) for o in base_eligible]
 
-    # Workstream B1.5: include room_rate as a state-derived base regressor
-    # when feature_order requests it. Theory: heat-balance ODE rearranged for
-    # our LHS gives  hp_setpoint − T_room = (C/k)·dT/dt + (UA/k)·outdoor_delta
-    # + Σ(Q_i/k). dT/dt sits in the same algebraic position as outdoor_delta —
-    # both state-derived structural features, both belong in the base solve.
-    # Identifiability requires sufficient variation in dT/dt; the equilibrium
-    # admission filter at line 2524 must be relaxed (B5) for this to identify.
-    _include_room_rate = bool(feature_order) and "room_rate" in feature_order
     # Workstream C v2 (orthogonal-lagged column): when present in feature_order,
     # WLS constructs a high-pass T_out column ``T_out − EMA(T_out, τ_A)``
     # after A1's τ is selected, appends it to the base regressors, and
@@ -2632,42 +2607,18 @@ def weighted_least_squares(
     _include_od_lagged = (
         bool(feature_order) and "outdoor_delta_lagged" in feature_order
     )
-    if _include_room_rate:
-        # B3-batch: retrospective EMA on the differentiated room_rate signal
-        # (cadence-derived τ for noise reduction; see _DTDT_FILTER_TAU_S).
-        # Mirrors what the online path does inside build_feature_vector so
-        # batch and online see consistent room_rate values.
-        rr_raw = [o.room_rate for o in base_eligible]
-        rr_wt = [o.wall_time for o in base_eligible]
-        rr_filtered = _apply_ema_to_values(rr_raw, rr_wt, _DTDT_FILTER_TAU_S)
-        X_base = [
-            [
-                1.0,
-                o.outdoor_temp_c - o.regressor_reference,  # type: ignore[operator]
-                rr_filtered[k] if rr_filtered[k] is not None else o.room_rate,
-            ]
-            for k, o in enumerate(base_eligible)
-        ]
-        n_base = 3
-        col_scales_base = [1.0, 1.0, 1.0]
-    else:
-        X_base = [
-            [1.0, o.outdoor_temp_c - o.regressor_reference]  # type: ignore[operator]
-            for o in base_eligible
-        ]
-        n_base = 2
-        col_scales_base = [1.0, 1.0]
+    X_base = [
+        [1.0, o.outdoor_temp_c - o.regressor_reference]  # type: ignore[operator]
+        for o in base_eligible
+    ]
+    n_base = 2
+    col_scales_base = [1.0, 1.0]
 
     # Scale outdoor_delta column
     col_od = [X_base[k][1] for k in range(m_base)]
     mean_od = sum(col_od) / m_base
     var_od = sum((c - mean_od) ** 2 for c in col_od) / m_base
     col_scales_base[1] = math.sqrt(var_od) if var_od > 1e-12 else 1.0
-    if _include_room_rate:
-        col_rr = [X_base[k][2] for k in range(m_base)]
-        mean_rr = sum(col_rr) / m_base
-        var_rr = sum((c - mean_rr) ** 2 for c in col_rr) / m_base
-        col_scales_base[2] = math.sqrt(var_rr) if var_rr > 1e-12 else 1.0
 
     ridge = 1e-6
     if _NUMPY_AVAILABLE:
@@ -3140,8 +3091,6 @@ def weighted_least_squares(
     # translated at the single boundary.  ``_perm[internal_idx]`` is the
     # feature_order position; ``_feat_to_internal`` is its inverse.
     _internal_order: list[str] = ["intercept", "outdoor_delta"]
-    if _include_room_rate:
-        _internal_order.append("room_rate")
     if _include_od_lagged:
         _internal_order.append("outdoor_delta_lagged")
     for _j, _m_input in enumerate(m_inputs):

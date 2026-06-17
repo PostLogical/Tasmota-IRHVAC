@@ -2909,8 +2909,8 @@ class TestSupplementalAutoModelInputs:
             }],
         })
         entity = FakePIEntity(config)
-        # 1 (outdoor_delta) + 1 (manual) + 1 (auto) + 1 (room_rate) + 2 (ToD) = 6
-        assert entity._pi._n_model_inputs == 6
+        # 1 (outdoor_delta) + 1 (manual) + 1 (auto) + 2 (ToD) = 5
+        assert entity._pi._n_model_inputs == 5
 
 
 # ── Ki-Changed Integral Scaling on Restore (L474-479) ───────────────
