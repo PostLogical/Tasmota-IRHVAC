@@ -1,2 +1,2 @@
 ,seed_factor,n_ticks,rollup_itae,rollup_overshoot,rollup_settling_time,rollup_reversals,rollup_setpoint_changes,rollup_integral_rms,rollup_rls_obs_count,rollup_cold_ticks,rollup_cold_max_run,rollup_cold_max_undershoot,rollup_total_kwh,rollup_avg_cop,rollup_kwh_per_degree_hour,final_error,final_room_temp,setpoint_min,setpoint_max
-0,1,160,523.92999999999995,1.9399999999999999,96,0,2,0.81000000000000005,0,2,2,1.29,0.51700000000000002,4.9699999999999998,0.0080999999999999996,0.019537692978886412,23.980462307021114,19,22
+0,1,160,564.04999999999995,1.9399999999999999,99,0,2,0.71999999999999997,0,2,2,1.29,0.51800000000000002,4.9699999999999998,0.0080999999999999996,0.019678565011197691,23.980321434988802,19,22

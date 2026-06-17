@@ -1,2 +1,2 @@
 ,imc_itae,smith_itae,imc_overshoot,smith_overshoot,imc_reversals,smith_reversals,imc_setpoint_changes,smith_setpoint_changes,imc_integral_rms,smith_integral_rms,imc_total_kwh,smith_total_kwh,imc_settling_time,smith_settling_time
-0,3235.9000000000001,3235.9000000000001,2.9199999999999999,2.9199999999999999,0,0,1,1,2.6299999999999999,2.71,1.157,1.157,177,177
+0,3235.9000000000001,3235.9000000000001,2.9199999999999999,2.9199999999999999,0,0,1,1,0.78000000000000003,0.84999999999999998,1.157,1.157,177,177

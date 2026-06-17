@@ -1,2 +1,2 @@
 ,seed_factor,n_ticks,rollup_itae,rollup_overshoot,rollup_settling_time,rollup_reversals,rollup_setpoint_changes,rollup_integral_rms,rollup_rls_obs_count,rollup_cold_ticks,rollup_cold_max_run,rollup_cold_max_undershoot,rollup_total_kwh,rollup_avg_cop,rollup_kwh_per_degree_hour,late_temp_range,late_temp_max,late_temp_min,late_temp_mean
-0,1.5,240,510.05000000000001,1.27,63,0,2,1.8600000000000001,0,0,0,0,1.9099999999999999,3.4700000000000002,0.0103,0.016043398608406534,20.28989270148999,20.273849302881583,20.280198763615495
+0,1.5,240,733.13,1.27,78,0,2,2.5600000000000001,0,0,0,0,1.913,3.4700000000000002,0.0103,0.016478407028003517,20.290490184216051,20.274011777188047,20.280533400251556

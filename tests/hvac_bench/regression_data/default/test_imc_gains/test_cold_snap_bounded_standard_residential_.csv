@@ -1,2 +1,2 @@
 ,flat_itae,imc_itae,flat_overshoot,imc_overshoot,flat_reversals,imc_reversals,flat_setpoint_changes,imc_setpoint_changes,flat_integral_rms,imc_integral_rms,flat_total_kwh,imc_total_kwh,flat_settling_time,imc_settling_time
-0,0,80.760000000000005,0.46000000000000002,0.57999999999999996,0,0,3,3,0.55000000000000004,1.8100000000000001,1.173,1.1699999999999999,0,174
+0,0,0,0.46000000000000002,0.40999999999999998,0,0,2,2,0.39000000000000001,1.3799999999999999,1.177,1.1779999999999999,0,0
