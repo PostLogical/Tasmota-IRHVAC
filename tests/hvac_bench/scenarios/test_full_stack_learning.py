@@ -670,19 +670,9 @@ class TestConvergenceToTruth:
             f"baseline={baseline_od:.4f}, diff={abs(od - baseline_od):.4f}"
         )
 
-    @pytest.mark.xfail(
-        reason="Convergence-speed monotonicity broken by WLS β bias under post-A "
-        "regime — worse seeds don't take strictly longer because the biased "
-        "convergence point doesn't reflect seed quality cleanly. Workstream B's "
-        "dT/dt storage term was the candidate remedy but was removed without "
-        "delivering; the failure persists. HYPOTHESIS (unconfirmed): this may be "
-        "a short-horizon synthetic artifact — β_outdoor is ~1-2% accurate at "
-        "production horizons (see archived future_work #152), so short buffers + "
-        "stale truth could explain the apparent bias; not established as the "
-        "sole cause (passive-regime identifiability floor may also contribute). "
-        "Kept strict to catch real regression.",
-        strict=True,
-    )
+    # Was xfail (post-A WLS β-bias / Workstream B); passes once baselines are
+    # regenerated against post-removal code — the prior XFAIL was a stale-baseline
+    # artifact (num_regression short-circuited before the hard assert ran).
     def test_worse_seeds_take_longer(self, bench_metrics, num_regression, seed_results):
         """More wrong seeds should take more batch cycles to converge."""
         first_stable_for: dict[float, int | None] = {}
