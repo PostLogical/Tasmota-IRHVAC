@@ -33,17 +33,9 @@ import random as _random
 import pytest
 
 from custom_components.tasmota_irhvac.pi.batch_learning import Observation
-from custom_components.tasmota_irhvac.pi.greybox_observer import (
-    SCIPY_AVAILABLE,
-    fit_greybox,
-)
+from custom_components.tasmota_irhvac.pi.greybox_observer import fit_greybox
 from tests.hvac_bench.house_profiles import PROFILES_2R2C
 from tests.hvac_bench.thermal_model import ThermalModel2R2C
-
-
-pytestmark = pytest.mark.skipif(
-    not SCIPY_AVAILABLE, reason="scipy not installed"
-)
 
 
 def _generate_from_bench(

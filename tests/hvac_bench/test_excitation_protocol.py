@@ -38,7 +38,6 @@ import math
 import pytest
 
 from custom_components.tasmota_irhvac.pi.greybox_observer import (
-    SCIPY_AVAILABLE,
     _LIT_PRIOR_MEAN,
     _LIT_PRIOR_SIGMA,
     PriorState,
@@ -59,7 +58,6 @@ from tests.hvac_bench.open_loop_runner import OpenLoopConfig, run_open_loop_prob
 
 pytestmark = [
     pytest.mark.design,
-    pytest.mark.skipif(not SCIPY_AVAILABLE, reason="scipy not installed"),
 ]
 
 

@@ -25,7 +25,6 @@ from custom_components.tasmota_irhvac.pi.greybox_observer import (
     MASS_RATIO_BOUNDS,
     MIN_OBSERVATIONS_2R2C,
     MIN_TIMESPAN_DAYS_2R2C,
-    SCIPY_AVAILABLE,
     SOLAR_AIR_FRACTION,
     SOLAR_WALL_FRACTION,
     UA_C_BOUNDS,
@@ -44,11 +43,6 @@ from custom_components.tasmota_irhvac.pi.greybox_observer import (
     promote_posterior,
 )
 from custom_components.tasmota_irhvac.pi.batch_learning import Observation
-
-
-pytestmark = pytest.mark.skipif(
-    not SCIPY_AVAILABLE, reason="scipy not installed"
-)
 
 
 class TestFindSolarEntity:

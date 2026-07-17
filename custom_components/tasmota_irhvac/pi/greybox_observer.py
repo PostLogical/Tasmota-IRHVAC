@@ -55,13 +55,10 @@ from .capacity_profiles import get_profile as _get_capacity_profile
 
 _LOGGER = logging.getLogger(__name__)
 
-# Try to import scipy; gracefully degrade if unavailable.
-try:
-    from scipy.optimize import least_squares as _least_squares
-    from scipy.linalg import expm as _expm
-    SCIPY_AVAILABLE = True
-except ImportError:
-    SCIPY_AVAILABLE = False
+# scipy is a hard requirement (manifest.json ``requirements``); Home Assistant
+# installs it before this integration loads, so import unconditionally.
+from scipy.optimize import least_squares as _least_squares
+from scipy.linalg import expm as _expm
 
 
 # ── Parameter bounds (rate coefficients) ─────────────────────────────
@@ -666,16 +663,8 @@ def fit_greybox(
             shared across modes.
 
     Returns:
-        GreyboxResult (1R1C or 2R2C) or None if insufficient data or
-        scipy unavailable.
+        GreyboxResult (1R1C or 2R2C) or None if insufficient data.
     """
-    if not SCIPY_AVAILABLE:
-        _LOGGER.info(
-            "Grey-box observer: scipy not available. "
-            "Install scipy for advanced energy balance fitting."
-        )
-        return None
-
     # Filter to observations with valid outdoor temperature.
     eligible = [o for o in observations if o.outdoor_temp_c is not None]
     # GreyboxBuffer.get_all() returns storage-slot order; SlevPolicy eviction

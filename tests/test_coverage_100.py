@@ -439,16 +439,6 @@ class TestPIControllerCoverageGaps:
         await pi._pi_tick()
         # Verify it runs — the clamped path is exercised
 
-    # Line 1887: greybox diagnostics with scipy unavailable
-    def test_greybox_diagnostics_no_scipy(self):
-        """get_greybox_state returns Failed when scipy unavailable (line 1887)."""
-        entity = _make_pi()
-        pi = entity._pi
-        with patch("custom_components.tasmota_irhvac.pi.pi_controller.SCIPY_AVAILABLE", False):
-            state = pi.get_greybox_state()
-        assert state["state"] == "Failed"
-        assert state["reason"] == "scipy unavailable"
-
     # Lines 1899-1941: greybox diagnostics with result
     def test_greybox_diagnostics_with_result(self):
         """get_greybox_state returns model details when fit exists (lines 1899-1941)."""
@@ -1114,24 +1104,10 @@ class TestRepairsCoverageGaps:
 class TestGreyboxObserverCoverageGaps:
     """Cover missing lines in greybox_observer.py."""
 
-    # Lines 57-58: scipy unavailable
-    def test_scipy_unavailable(self):
-        """SCIPY_AVAILABLE=False path (lines 57-58, 163-167)."""
-        import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        orig = go.SCIPY_AVAILABLE
-        try:
-            go.SCIPY_AVAILABLE = False
-            result = go.fit_greybox([], model_inputs=[])
-            assert result is None
-        finally:
-            go.SCIPY_AVAILABLE = orig
-
     # Lines 299-301: least_squares exception
     def test_least_squares_exception(self):
         """fit_greybox returns None when least_squares fails (lines 299-301)."""
         import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        if not go.SCIPY_AVAILABLE:
-            pytest.skip("scipy required")
         obs = []
         for i in range(50):
             obs.append(Observation(
@@ -1149,8 +1125,6 @@ class TestGreyboxObserverCoverageGaps:
     def test_jacobian_exception(self):
         """Jacobian SE computation handles exception (lines 325-326)."""
         import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        if not go.SCIPY_AVAILABLE:
-            pytest.skip("scipy required")
         import numpy as np
         obs = []
         for i in range(100):
@@ -1170,8 +1144,6 @@ class TestGreyboxObserverCoverageGaps:
     def test_empty_result_hp_offset_diversity(self):
         """hp_offset_diversity gate is False when n=0 (line 469)."""
         import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        if not go.SCIPY_AVAILABLE:
-            pytest.skip("scipy required")
         from custom_components.tasmota_irhvac.pi.greybox_observer import GreyboxResult
         result = GreyboxResult(
             c0=0.0, ua_c=0.01, k_c=0.01, alpha_c=0.001,
@@ -2216,8 +2188,6 @@ class TestGreyboxSolarPath:
         To get fix_k_c: all observations have same HP setpoint (no variance).
         """
         import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        if not go.SCIPY_AVAILABLE:
-            pytest.skip("scipy required")
 
         obs = []
         for i in range(80):
@@ -2242,8 +2212,6 @@ class TestGreyboxSolarPath:
     def test_greybox_jacobian_exception(self):
         """Jacobian SE computation handles pinv exception (lines 325-326)."""
         import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        if not go.SCIPY_AVAILABLE:
-            pytest.skip("scipy required")
         import numpy as np
 
         obs = []
@@ -2579,28 +2547,6 @@ class TestRemainingSmallGaps:
         cmd = provider.tick(100.0 + 30000, 20.0)  # 500 min > 480
         assert cmd.phase in ("complete", "aborted")
 
-    # ── greybox_observer.py lines 57-58: scipy import fallback ──
-    def test_greybox_scipy_import_fallback(self):
-        """SCIPY_AVAILABLE=False when scipy import fails (lines 57-58)."""
-        import sys, importlib
-        import custom_components.tasmota_irhvac.pi.greybox_observer as go
-        scipy_mod = sys.modules.get("scipy.optimize")
-        scipy_base = sys.modules.get("scipy")
-        sys.modules["scipy.optimize"] = None
-        sys.modules["scipy"] = None
-        try:
-            importlib.reload(go)
-            assert go.SCIPY_AVAILABLE is False
-        finally:
-            if scipy_mod is not None:
-                sys.modules["scipy.optimize"] = scipy_mod
-            else:
-                sys.modules.pop("scipy.optimize", None)
-            if scipy_base is not None:
-                sys.modules["scipy"] = scipy_base
-            else:
-                sys.modules.pop("scipy", None)
-            importlib.reload(go)
 
     # ── area_method.py lines 135-136: step_magnitude < 0.5 defense guard ──
     def test_area_accumulate_small_step_defense(self):

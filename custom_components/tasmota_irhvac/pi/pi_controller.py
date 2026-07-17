@@ -46,7 +46,6 @@ from .greybox_observer import (
     GreyboxBridgeResult,
     GreyboxResult,
     PriorState,
-    SCIPY_AVAILABLE,
     find_solar_entity,
     fit_greybox,
     greybox_to_beta,
@@ -4777,8 +4776,6 @@ class PIController:
         `GreyboxResult.as_dict()`). The legacy getter assembles the wire
         format from both sources.
         """
-        if not SCIPY_AVAILABLE:
-            return GreyboxSnapshot(state="Failed", reason="scipy unavailable")
         if len(self._greybox_buffer) == 0:
             return GreyboxSnapshot(state="Failed", reason="buffer empty")
         if self._last_greybox_result is None:
