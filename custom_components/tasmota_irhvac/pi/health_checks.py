@@ -23,12 +23,9 @@ from typing import Any
 # conflict with coverage's numpy reload (scipy 1.16+ behavior).
 #   stdtr(df, x): Student-t CDF at x with df degrees of freedom
 #   ndtri(p):    inverse standard-normal CDF (= norm.ppf)
-try:
-    from scipy.special import ndtri as _ndtri
-    from scipy.special import stdtr as _stdtr
-    _SCIPY_AVAILABLE = True
-except ImportError:  # pragma: no cover — scipy is a hard dependency in this codebase
-    _SCIPY_AVAILABLE = False
+# scipy is a hard requirement (manifest.json ``requirements``); import directly.
+from scipy.special import ndtri as _ndtri
+from scipy.special import stdtr as _stdtr
 
 
 # ── CUSUM anomaly detection constants ────────────────────────────────
@@ -348,14 +345,10 @@ def update_self_starting_cusum(
     T_scaled = math.sqrt(n_pre / (n_pre + 1)) * T
 
     # 5. Transform Student-t → Normal via scipy.special (lightweight)
-    if _SCIPY_AVAILABLE:
-        cdf = float(_stdtr(n_pre - 1, T_scaled))
-        # Clip to avoid ndtri(0)=-∞ or ndtri(1)=+∞ from extreme T_scaled
-        cdf = max(min(cdf, 1.0 - 1e-12), 1e-12)
-        U = float(_ndtri(cdf))
-    else:  # pragma: no cover — scipy is required in this codebase
-        # Fallback: treat scaled T as Gaussian. Reasonable for n > 30.
-        U = T_scaled
+    cdf = float(_stdtr(n_pre - 1, T_scaled))
+    # Clip to avoid ndtri(0)=-∞ or ndtri(1)=+∞ from extreme T_scaled
+    cdf = max(min(cdf, 1.0 - 1e-12), 1e-12)
+    U = float(_ndtri(cdf))
 
     # 6. CUSUM update.  Capture pre-update state for run-start
     # transition detection (Basseville-Nikiforov §2.2.18 change-point
