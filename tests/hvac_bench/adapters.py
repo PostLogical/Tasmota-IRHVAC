@@ -16,6 +16,7 @@ from custom_components.tasmota_irhvac.const import DEFAULT_KAPPA_THRESHOLD
 from tests.conftest import _PITestEntityRoomTempMixin, make_pi_config
 from tests.hvac_bench.constants import _SIM_EPOCH
 from tests.hvac_bench.mock_states import MockStates, _BenchHass
+from tests.hvac_bench.send_gate import SendGate
 
 
 class TasmotaPIAdapter:
@@ -65,6 +66,13 @@ class TasmotaPIAdapter:
         )
         self._pi = self._entity._pi
         self._loop = asyncio.new_event_loop()
+        # Send-gate: the HP holds its last COMMANDED setpoint (updated only
+        # when a tick returns True → send_ir fires), so an out-of-gate write
+        # to _hp_setpoint never reaches the simulated HP. See send_gate.py.
+        # Lazily bound on the first tick so it captures the construction-time
+        # _hp_setpoint. Probe-off scenarios are unaffected (commanded ==
+        # stored on every tick).
+        self._send_gate: SendGate | None = None
 
         if tau_fast_seed is not None or tau_slow_seed is not None:
             self._inject_plant_seeds(tau_fast_seed, tau_slow_seed)
@@ -143,9 +151,15 @@ class TasmotaPIAdapter:
 
         sim_dt = _SIM_EPOCH + timedelta(seconds=self._sim_clock)
         with freeze_time(sim_dt):
-            self._loop.run_until_complete(self._pi._pi_tick())
+            committed = self._loop.run_until_complete(self._pi._pi_tick())
 
-        return float(self._pi._hp_setpoint)
+        return self._apply_send_gate(bool(committed))
+
+    def _apply_send_gate(self, committed: bool) -> float:
+        """Return the commanded setpoint after honoring the send-gate."""
+        if self._send_gate is None:
+            self._send_gate = SendGate(self._pi._hp_setpoint)
+        return self._send_gate.commanded(committed, self._pi._hp_setpoint)
 
     def apply_user_setpoint_change(self, temp_c, room_temp_c, outdoor_temp_c,
                                    dt_seconds, model_inputs=None):
@@ -184,9 +198,13 @@ class TasmotaPIAdapter:
 
         sim_dt = _SIM_EPOCH + timedelta(seconds=self._sim_clock)
         with freeze_time(sim_dt):
-            self._loop.run_until_complete(self._pi.set_temperature(temp_c))
+            # set_temperature() ticks internally and returns the send-gate bool
+            # (pi_controller.py:2681).
+            committed = self._loop.run_until_complete(
+                self._pi.set_temperature(temp_c)
+            )
 
-        return float(self._pi._hp_setpoint)
+        return self._apply_send_gate(bool(committed))
 
     def run_pi_tick_sim_coherent(self) -> None:
         """Run one ``pi._pi_tick()`` with wall-clock frozen to sim time.

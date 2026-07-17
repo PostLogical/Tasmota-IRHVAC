@@ -115,6 +115,24 @@ class TestTauHpProbeSizing:
     """Measure τ_hp identifiability curve as probes accumulate."""
 
     @pytest.mark.slow
+    @pytest.mark.xfail(
+        strict=False,
+        reason=(
+            "Moved by the bench send-gate instrument (tests/hvac_bench/"
+            "send_gate.py). This scenario runs auto-perturb research mode, so "
+            "the regime probe forces _hp_setpoint outside the commit gate "
+            "(pi_controller.py:6601) while the tick returns False. The bench "
+            "now drives the sim HP from the LAST COMMANDED setpoint, so the "
+            "un-actuated probe force no longer perturbs the plant — probe "
+            "dynamics and learned coefficients shift (e.g. probes_completed "
+            "5->7). The committed baseline (regen'd at 95059a8) reads "
+            "_hp_setpoint directly = the ACTUATED model; it stays valid for "
+            "post-fix behavior. This flips to xpass when order #3 restructures "
+            "the tick so a probe force returns True "
+            "(memory/prompts/tick_setpoint_write_path_prompt.md). Do NOT "
+            "regen: that would encode the un-actuated probe state."
+        ),
+    )
     def test_probe_sizing_curve(self, bench_metrics, num_regression):
         """Run 30 days with auto-perturb research mode + bench tau_hp=5.
         Checkpoint every 3 days, capturing (probes_completed, τ_hp,

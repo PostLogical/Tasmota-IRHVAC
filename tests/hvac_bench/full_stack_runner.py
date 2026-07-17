@@ -36,6 +36,7 @@ from tests.hvac_bench.constants import (
     _SIM_EPOCH,
 )
 from tests.hvac_bench.house_profiles import PROFILES, PROFILES_2R2C
+from tests.hvac_bench.send_gate import SendGate
 from tests.hvac_bench.thermal_model import ThermalModel2R2C
 
 
@@ -701,6 +702,10 @@ def run_full_stack(
     _initial_sim_dt = _SIM_EPOCH + timedelta(seconds=adapter._sim_clock)
     _freezer = freeze_time(_initial_sim_dt)
     _frozen = _freezer.start()
+    # Model production's send-gate: the sim HP is driven by the LAST COMMANDED
+    # setpoint (updated only when the tick returns True → send_ir fires), not
+    # by whatever is currently stored in pi._hp_setpoint. See send_gate.py.
+    _send_gate = SendGate(pi._hp_setpoint)
     try:
         for tick in range(n_ticks):
             dt_seconds = tick_min * 60.0
@@ -806,13 +811,18 @@ def run_full_stack(
             _sim_dt = _SIM_EPOCH + timedelta(seconds=adapter._sim_clock)
             _frozen.move_to(_sim_dt)
             if pending_setpoint is not None:
-                adapter._loop.run_until_complete(
+                # set_temperature() ticks internally and returns the same
+                # send-gate bool the tick would (pi_controller.py:2681).
+                committed = adapter._loop.run_until_complete(
                     pi.set_temperature(pending_setpoint)
                 )
             else:
-                adapter._loop.run_until_complete(pi._pi_tick())
+                committed = adapter._loop.run_until_complete(pi._pi_tick())
 
-            hp_setpoint = float(pi._hp_setpoint)
+            # Drive the sim HP from what was actually commanded, not from the
+            # stored attribute — an out-of-gate write (e.g. a probe forcing
+            # _hp_setpoint while the tick returns False) must not reach the HP.
+            hp_setpoint = _send_gate.commanded(bool(committed), pi._hp_setpoint)
 
             # Zone model classification: mirror production logic
             delta = sensor_reading - hp_setpoint
@@ -945,6 +955,11 @@ def run_full_stack(
                 "wall_temp": getattr(model, "wall_temp", None),
                 "sensor_reading": sensor_reading,
                 "hp_setpoint": hp_setpoint,
+                # Stored controller setpoint. Equals hp_setpoint (commanded)
+                # on every tick UNLESS an out-of-gate writer moved _hp_setpoint
+                # without a send — hp_setpoint_stored != hp_setpoint flags the
+                # written-but-not-commanded divergence the send-gate now hides.
+                "hp_setpoint_stored": float(pi._hp_setpoint),
                 "hp_state": hp_state,
                 "integral": pi._pi_integral,
                 "ff_offset": pi._ff_offset,
