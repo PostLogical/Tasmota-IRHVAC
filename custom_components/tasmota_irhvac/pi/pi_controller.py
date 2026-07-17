@@ -3634,13 +3634,20 @@ class PIController:
         Called after saving seeds to config so seed-change detection
         doesn't flag the save as a user edit.
         """
+        # _heat_seeds/_cool_seeds are in PHYSICAL β space (β_phys = β_norm /
+        # scale), matching what a config reload produces (seed S → β_phys = -S,
+        # see FeatureSpec build and _apply_seed_changes/seeds_match consumers).
+        # beta_seed, by contrast, is NORMALIZED by definition (rls_model.py:81),
+        # so it takes β_norm directly.  Divide only for the seed arrays.
         heat_beta = self._rls_heat.beta
         cool_beta = self._rls_cool.beta
+        heat_scales = self._rls_heat.feature_scales
+        cool_scales = self._rls_cool.feature_scales
         for i in range(min(len(heat_beta), len(self._heat_seeds), self._rls_heat.n)):
-            self._heat_seeds[i] = round(heat_beta[i], 4)
+            self._heat_seeds[i] = round(heat_beta[i] / heat_scales[i], 4)
             self._rls_heat.beta_seed[i] = round(heat_beta[i], 4)
         for i in range(min(len(cool_beta), len(self._cool_seeds), self._rls_cool.n)):
-            self._cool_seeds[i] = round(cool_beta[i], 4)
+            self._cool_seeds[i] = round(cool_beta[i] / cool_scales[i], 4)
             self._rls_cool.beta_seed[i] = round(cool_beta[i], 4)
 
     def exclude_observations_by_time(

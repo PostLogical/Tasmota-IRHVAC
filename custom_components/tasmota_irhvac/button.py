@@ -27,9 +27,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
-    CONF_HAS_SET_H, CONF_HAS_SET_V, CONF_IR_ACTIONS,
-    CONF_PI_OUTDOOR_SEED_COOL,
-    CONF_PI_OUTDOOR_SEED_HEAT, CONF_PI_MODEL_INPUTS, DATA_KEY,
+    CONF_HAS_SET_H, CONF_HAS_SET_V, CONF_IR_ACTIONS, DATA_KEY,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -254,29 +252,14 @@ class SaveLearnedSeedsButton(ButtonEntity):
             return
 
         learned = pi.get_learned_seed_config()
-        new_options = dict(self._entry.options)
 
-        if "outdoor_seed_heat" in learned:
-            new_options[CONF_PI_OUTDOOR_SEED_HEAT] = learned["outdoor_seed_heat"]
-        if "outdoor_seed_cool" in learned:
-            new_options[CONF_PI_OUTDOOR_SEED_COOL] = learned["outdoor_seed_cool"]
-
-        model_inputs = list(new_options.get(CONF_PI_MODEL_INPUTS, []))
-        for i, seeds in enumerate(learned.get("input_seeds", [])):
-            if i < len(model_inputs):
-                updated = dict(model_inputs[i])
-                updated.update(seeds)
-                model_inputs[i] = updated
-        new_options[CONF_PI_MODEL_INPUTS] = model_inputs
-
-        self.hass.config_entries.async_update_entry(
-            self._entry, options=new_options,
-        )
+        from .seed_save import write_learned_seeds
+        write_learned_seeds(self.hass, self._entry, learned)
         pi.apply_saved_seeds()
 
         _LOGGER.info(
             "Saved learned seeds: outdoor_heat=%.4f, outdoor_cool=%.4f, inputs=%s",
-            new_options.get(CONF_PI_OUTDOOR_SEED_HEAT, 0),
-            new_options.get(CONF_PI_OUTDOOR_SEED_COOL, 0),
-            [(m.get("name"), m.get("seed_heat"), m.get("seed_cool")) for m in model_inputs],
+            learned.get("outdoor_seed_heat", 0),
+            learned.get("outdoor_seed_cool", 0),
+            learned.get("input_seeds", []),
         )

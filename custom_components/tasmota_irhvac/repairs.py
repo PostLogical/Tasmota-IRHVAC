@@ -72,29 +72,10 @@ class SaveSeedsRepairFlow(RepairsFlow):
             if not hasattr(pi, "get_learned_seed_config"):
                 return self.async_abort(reason="pi_not_available")
 
-            from .const import (
-                CONF_PI_OUTDOOR_SEED_COOL,
-                CONF_PI_OUTDOOR_SEED_HEAT,
-                CONF_PI_MODEL_INPUTS,
-            )
-
             learned = pi.get_learned_seed_config()
-            new_options = dict(entry.options)
 
-            if "outdoor_seed_heat" in learned:
-                new_options[CONF_PI_OUTDOOR_SEED_HEAT] = learned["outdoor_seed_heat"]
-            if "outdoor_seed_cool" in learned:
-                new_options[CONF_PI_OUTDOOR_SEED_COOL] = learned["outdoor_seed_cool"]
-
-            model_inputs = list(new_options.get(CONF_PI_MODEL_INPUTS, []))
-            for i, seeds in enumerate(learned.get("input_seeds", [])):
-                if i < len(model_inputs):
-                    updated = dict(model_inputs[i])
-                    updated.update(seeds)
-                    model_inputs[i] = updated
-            new_options[CONF_PI_MODEL_INPUTS] = model_inputs
-
-            self.hass.config_entries.async_update_entry(entry, options=new_options)
+            from .seed_save import write_learned_seeds
+            write_learned_seeds(self.hass, entry, learned)
             pi.apply_saved_seeds()
 
             _LOGGER.info(
