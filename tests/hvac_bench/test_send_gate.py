@@ -100,15 +100,6 @@ async def test_probe_off_commanded_equals_stored():
 # ── The bug the instrument now makes visible (order #3's ready failing test) ──
 
 
-@pytest.mark.xfail(
-    reason="Regime probe forces _hp_setpoint outside the commit gate "
-    "(pi_controller.py:6601) so the tick returns False and send_ir never "
-    "fires — the forced setpoint is stored but never commanded. Fixed by the "
-    "tick setpoint-write restructure (order #3, "
-    "memory/prompts/tick_setpoint_write_path_prompt.md); this test flips green "
-    "when the tick returns True for a probe-forced setpoint.",
-    strict=True,
-)
 @pytest.mark.asyncio
 async def test_regime_probe_force_is_actually_commanded():
     """Probe forcing HP to idle must ACTUATE, not just move the stored value.

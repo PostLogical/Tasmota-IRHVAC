@@ -6598,7 +6598,13 @@ class PIController:
             auto_perturb_active=self._auto_perturb.offset != 0.0,
         )
         if probe_result.force_min_setpoint:
-            self._hp_setpoint = int(self._min_temp_c)
+            # Do NOT write self._hp_setpoint here.  Like the overtemp regime
+            # (:7022), the force only sets its flags/intent; the actual
+            # setpoint write is deferred to the single writer in the commit
+            # gate below (via the ordered ladder at :7213).  Writing early
+            # pre-clobbered ``old_hp_setpoint``, so the ladder saw old==new,
+            # the commit gate never fired, the tick returned False, and the
+            # forced idle was stored but never commanded (no send_ir).
             hp_observation_usable = False
             hp_estimated_active = False
 
@@ -6704,7 +6710,14 @@ class PIController:
             # buffer rejects this observation (its y-target is
             # meaningless during forced HP-off) and PI integrator
             # freeze (Aström-Hägglund §3.5) kicks in.
-            self._hp_setpoint = cusum_probe_result.force_setpoint
+            #
+            # Like the regime probe above, do NOT write self._hp_setpoint
+            # here; the force is applied by the ordered ladder + single
+            # writer in the commit gate (:7213 branch below).  The prior
+            # early write both pre-clobbered ``old_hp_setpoint`` (so the
+            # commit never fired) AND, lacking a ladder branch, could be
+            # re-rounded away by the PI hysteresis — the force never
+            # actuated.
             hp_observation_usable = False
             hp_estimated_active = False
         if cusum_probe_result.analyze_now:
@@ -7209,7 +7222,17 @@ class PIController:
         # appeared in the old structure.
         old_hp_setpoint = self._hp_setpoint
 
-        # Midpoint-crossing hysteresis
+        # ── Ordered setpoint-decision ladder ────────────────────────
+        # This if/elif chain is the SOLE arbiter of the next setpoint.
+        # Every subsystem that wants to force the HP (regime probe, overtemp
+        # regime, CUSUM probe) sets flags/intent earlier in the tick but does
+        # NOT write self._hp_setpoint; the chosen value flows through the
+        # single writer in the commit gate below.  Precedence is deliberate
+        # and lives in branch ORDER (highest first):
+        #   1. regime (cal-band) probe force
+        #   2. overtemp safety regime
+        #   3. CUSUM probe force
+        #   4. PI midpoint-crossing hysteresis (normal control)
         new_setpoint = old_hp_setpoint
         if probe_result.force_min_setpoint:
             # Regime probe is actively forcing HP to min to observe room
@@ -7221,13 +7244,45 @@ class PIController:
             # Over-temp regime forces HP to the idle setpoint for the active
             # mode (heat: min, cool: max).  Overrides hysteresis because the
             # gate is acting on physical state, not the PI's commanded value.
+            # Ordered ABOVE the CUSUM probe: an active safety regime must win
+            # over a diagnostic probe reduction.
             new_setpoint = int(self._min_temp_c if is_heating else self._max_temp_c)
+        elif cusum_probe_result.force_setpoint is not None:
+            # CUSUM-triggered probe (#138, default-off) forcing HP to its
+            # reduced/idle probe target.  Precedence guard, made explicit
+            # here rather than relying on it implicitly: the cal-band probe
+            # (branch 1) already defers CUSUM upstream — CUSUM's tick input
+            # is_clamped is True whenever cal-band is BASELINE/PROBE (:6690),
+            # so force_setpoint is None while branch 1 could fire.  Ordering
+            # CUSUM after regime+overtemp keeps that precedence correct even
+            # if that upstream invariant ever changes.  Placed ABOVE the PI
+            # hysteresis so the probe target actuates instead of being
+            # re-rounded away by PI's clamped_setpoint.
+            new_setpoint = int(cusum_probe_result.force_setpoint)
         elif clamped_setpoint > old_hp_setpoint + 0.5:
             new_setpoint = round(clamped_setpoint)
         elif clamped_setpoint < old_hp_setpoint - 0.5:
             new_setpoint = round(clamped_setpoint)
         # TODO: int() assumes 1°C vendor resolution; use vendor setpoint_step
         new_setpoint = int(max(self._min_temp_c, min(self._max_temp_c, new_setpoint)))
+
+        # A probe force (regime or CUSUM) is an ARTIFICIAL setpoint excursion
+        # driven to observe the room, not a control response to error.  It must
+        # actuate (single write + True return + IR send) so the HP actually
+        # goes to its idle/min target — that is the whole point of the
+        # restructure — but it must be INVISIBLE to control/learning
+        # bookkeeping (dwell timer, metrics, boundary Layer 2, plant_id); see
+        # the commit-exit block below for the per-consumer rationale.  It DOES
+        # deposit a greybox observation (carrying the real forced setpoint,
+        # e.g. min, plus the hp-uncertain flag — NOT a null "HP off"), which is
+        # the probe's payoff for isolating ua_c.  It also bypasses the dwell
+        # hold on entry (below) so the force is not throttled by anti-chatter.
+        # Overtemp is deliberately excluded: it is a genuine physical-state
+        # response, keeps its hooks, and its behavior must not move.
+        probe_force_active = (
+            probe_result.force_min_setpoint
+            or cusum_probe_result.force_setpoint is not None
+        )
 
         # Decide whether to commit the change.  Carries the IR-send /
         # logging / boundary / plant-id updates that follow Observation
@@ -7260,8 +7315,16 @@ class PIController:
             else:
                 time_since_last = now_mono - self._last_setpoint_change_time
                 can_change = time_since_last >= self._SETPOINT_HOLD_SECONDS
-            if abs_error > 1.0:
-                can_change = True  # Large error = urgent demand, bypass hold
+            if abs_error > 1.0 or probe_force_active:
+                # Large error = urgent demand, bypass hold.  A probe force also
+                # bypasses: the dwell hold is anti-chatter for PI control, but a
+                # probe is a deliberate observation action on its own state-
+                # machine schedule.  Without this, the probe (which fires when
+                # the room is STABLE, so abs_error is small and the urgent
+                # bypass does not apply) would be silently held, the HP would
+                # never reach idle, and the probe would observe a non-idle HP —
+                # corrupting the identified τ_hp.  See ``probe_force_active``.
+                can_change = True
             if can_change:
                 self._hp_setpoint = new_setpoint
                 sp_change_committed = True
@@ -7417,21 +7480,41 @@ class PIController:
                 self._log_prefix, error, smith_correction, p_term, i_term, d_term, self._ff_offset,
                 clamped_setpoint, old_hp_setpoint, new_setpoint,
             )
-            self._last_setpoint_change_time = now_mono
-            self._metrics.record_setpoint_change()
-            # Boundary estimator Layer 2: record setpoint change
-            self._boundary_estimator.record_setpoint_change(
-                mono_time=now_mono,
-                old_setpoint=int(old_hp_setpoint),
-                new_setpoint=new_setpoint,
-                current_c=current_c,
-                room_rate=self._room_temp_rate,
-            )
-            # Start τ observation on significant setpoint changes
-            if (self._pi_plant_id_enabled
-                    and self._inputs.outdoor_temp is not None
-                    and not self._any_model_input_unavailable()):
-                self._plant_id.start_observation(now_mono, current_c, desired_c, float(change), self._ff_offset)
+            # Commit bookkeeping — ALL of it is suppressed for a probe force.
+            # A probe force actuates the hardware (the single write above +
+            # this True return + IR send + the greybox observation below) but
+            # is INVISIBLE to every control/learning bookkeeping consumer,
+            # because it is an artificial excitation, not a demand-driven
+            # change:
+            #   • dwell timer — not reset, so the probe's own restore (and the
+            #     next genuine change) are not throttled by the probe's entry.
+            #   • metrics counter — a probe force is not a control setpoint
+            #     change for chatter accounting.
+            #   • boundary Layer 2 (record_setpoint_change) — the probe has its
+            #     own intake (record_probe_evidence at COOLDOWN); feeding the
+            #     forced transient here would double-count.
+            #   • plant_id τ observation — probe-as-excitation for identification
+            #     is the parked #138 dual-control question.
+            # This mirrors the pre-restructure model, where a probe force never
+            # committed and so touched none of these — but now the actuation is
+            # correct (the tick returns True) instead of silently dropped.
+            # Overtemp is deliberately NOT covered (probe_force_active excludes
+            # it): it is a genuine physical-state response and keeps its hooks.
+            if not probe_force_active:
+                self._last_setpoint_change_time = now_mono
+                self._metrics.record_setpoint_change()
+                self._boundary_estimator.record_setpoint_change(
+                    mono_time=now_mono,
+                    old_setpoint=int(old_hp_setpoint),
+                    new_setpoint=new_setpoint,
+                    current_c=current_c,
+                    room_rate=self._room_temp_rate,
+                )
+                # Start τ observation on significant setpoint changes
+                if (self._pi_plant_id_enabled
+                        and self._inputs.outdoor_temp is not None
+                        and not self._any_model_input_unavailable()):
+                    self._plant_id.start_observation(now_mono, current_c, desired_c, float(change), self._ff_offset)
             return True
 
         if sp_change_held:
