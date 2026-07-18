@@ -2610,6 +2610,29 @@ class PIController:
                         and not rls_for_mode.frozen[coeff_idx]
                     ):
                         m_input["lag_tau"] = best_tau
+            # outdoor_delta is feature index 1 but NOT a member of
+            # _model_inputs, so the loop above (which only reaches feature
+            # indices >= 2) can never re-apply its tau.  Re-apply the best
+            # confirmed OD tau directly, mirroring the live batch writer
+            # (pi_controller ~1985, applies once _TAU_CONFIRM_COUNT=2
+            # detections agree — no frozen gate, since beta_outdoor is
+            # always identifiable / frozen_at_init=False).  Without this the
+            # restored beta_outdoor — identified against EMA-smoothed OD —
+            # multiplies raw OD every tick until the next batch re-detects.
+            od_best_tau: float | None = None
+            od_best_count = 0
+            for mode_tag in ("heat", "cool"):
+                key = f"outdoor_delta:{mode_tag}"
+                cnt = self._detected_lag_tau_count.get(key, 0)
+                if (
+                    cnt >= 2
+                    and cnt > od_best_count
+                    and key in self._detected_lag_tau
+                ):
+                    od_best_tau = self._detected_lag_tau[key]
+                    od_best_count = cnt
+            if od_best_tau is not None:
+                self._inputs.outdoor_delta_tau = od_best_tau
         # Restore plant estimate and recompute IMC gains
         if self._plant_id.enabled:
             restore_data = data.plant_identifier_state or {}

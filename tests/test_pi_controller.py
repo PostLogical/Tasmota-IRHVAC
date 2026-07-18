@@ -2613,6 +2613,63 @@ class TestG3AnomalyQueuePersistence:
         assert pi2._anomaly_events == []
 
 
+class TestG3OutdoorDeltaTauPersistence:
+    """R5 — auto-detected outdoor_delta EMA tau must be re-applied on restart.
+
+    outdoor_delta is feature index 1 but is NOT a configured model_input, so
+    the restore loop (which iterates self._model_inputs, feature indices >=2)
+    can never re-apply its tau. The detected_lag_tau dict IS persisted with
+    the "outdoor_delta:{mode}" keys, but nothing writes them back to
+    self._inputs.outdoor_delta_tau — so it reverts to 0.0 and the FF predict
+    path silently multiplies the restored beta_outdoor (identified against
+    EMA-smoothed OD) by RAW OD until the next batch re-detects (up to ~12h).
+    """
+
+    def test_outdoor_delta_tau_reapplied_on_restart(self):
+        """A confirmed OD tau survives AND is re-applied to the live filter."""
+        pi = FakePIEntity(make_pi_config())._pi
+        tau = 3600.0
+        # Mirror the live batch apply path (pi_controller ~1985): two
+        # consistent heat-mode detections applied the smoothed tau to the
+        # manager and recorded the confirmation in the detected-lag dicts.
+        pi._detected_lag_tau["outdoor_delta:heat"] = tau
+        pi._detected_lag_tau_count["outdoor_delta:heat"] = 2
+        pi._inputs.outdoor_delta_tau = tau
+        pi._inputs.update_lag_filters(dt_seconds=60.0, outdoor_delta_raw=5.0)
+        assert pi._inputs.outdoor_delta_tau == tau
+
+        pi2 = _roundtrip_controller(pi, make_pi_config())
+
+        # The tau must be re-applied, not just persisted-as-data.
+        assert pi2._inputs.outdoor_delta_tau == tau
+
+        # Behavioral consequence: build_feature_vector uses the EMA path.
+        # After the first (seeding) update the filtered OD equals the raw
+        # seed; a subsequent raw step must be smoothed (EMA lag), not passed
+        # through as the raw value.
+        pi2._inputs.update_lag_filters(dt_seconds=60.0, outdoor_delta_raw=5.0)
+        seeded = pi2._inputs.build_feature_vector(outdoor_delta=5.0)[1]
+        pi2._inputs.update_lag_filters(dt_seconds=60.0, outdoor_delta_raw=15.0)
+        smoothed = pi2._inputs.build_feature_vector(outdoor_delta=15.0)[1]
+        assert seeded == pytest.approx(5.0)
+        assert 5.0 < smoothed < 15.0  # EMA-lagged, not the raw 15.0
+
+    def test_unconfirmed_od_tau_not_applied(self):
+        """Only ONE detection (count<2) → tau stays 0.0 after restore.
+
+        Matches the live gate (_TAU_CONFIRM_COUNT=2): an unconfirmed
+        detection must not activate the EMA path.
+        """
+        pi = FakePIEntity(make_pi_config())._pi
+        pi._detected_lag_tau["outdoor_delta:heat"] = 3600.0
+        pi._detected_lag_tau_count["outdoor_delta:heat"] = 1  # unconfirmed
+        # outdoor_delta_tau stays 0.0 (live path never applied it)
+        assert pi._inputs.outdoor_delta_tau == 0.0
+
+        pi2 = _roundtrip_controller(pi, make_pi_config())
+        assert pi2._inputs.outdoor_delta_tau == 0.0
+
+
 # ── on_remote_change standalone tests ────────────────────────────────
 
 
