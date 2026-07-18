@@ -106,6 +106,12 @@ class PIExtraStoredData(ExtraStoredData):
     # actionable evidence while the detector still believes it fired.  Each
     # entry is an ``AnomalyEvent.as_dict()``.
     anomaly_events: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # Feature-vector layout (ordered names) the RLS betas / seeds above were
+    # written under.  Lets restore remap by name when a model input is
+    # added/removed between restarts, instead of a positional prefix copy
+    # that shifts the time-of-day tail.  Empty on legacy saves → positional
+    # fallback.
+    feature_names: list[str] = dataclasses.field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
@@ -166,6 +172,7 @@ class PIExtraStoredData(ExtraStoredData):
             "cusum_cooldown_until_epoch": self.cusum_cooldown_until_epoch,
             "cusum_window_residuals": self.cusum_window_residuals,
             "anomaly_events": self.anomaly_events,
+            "feature_names": self.feature_names,
         }
 
     @classmethod
@@ -244,6 +251,7 @@ class PIExtraStoredData(ExtraStoredData):
                     float(r) for r in restored.get("cusum_window_residuals", [])
                 ],
                 anomaly_events=list(restored.get("anomaly_events", [])),
+                feature_names=list(restored.get("feature_names", [])),
             )
         except (KeyError, ValueError, TypeError, AttributeError):
             # Returning None lets callers fall through to the next

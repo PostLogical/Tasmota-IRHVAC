@@ -2284,6 +2284,9 @@ class PIController:
             ff_load_fraction=self._metrics.ff_load_fraction,
             rls_heat_model=self._rls_heat.as_dict(),
             rls_cool_model=self._rls_cool.as_dict(),
+            # Layout the RLS betas / seeds were written under, so restore can
+            # remap by name if a model input is added/removed before reload.
+            feature_names=list(self._features.names),
             lag_filter_states=self._inputs.get_lag_states(),
             heat_seeds_at_learn=list(self._heat_seeds),
             cool_seeds_at_learn=list(self._cool_seeds),
@@ -2377,9 +2380,19 @@ class PIController:
         # Restore RLS models if available. Pass seed_coefficients so that
         # if model inputs changed (different vector length), new inputs get
         # seeded instead of zeroed.
+        # If the feature layout changed since the save (a model input added/
+        # removed shifts the time-of-day tail), build a map from each current
+        # feature index to its index in the saved vector — None for a feature
+        # that didn't exist then. Restore remaps betas / seeds through this
+        # instead of a positional prefix copy. None → unchanged/legacy save →
+        # positional fallback.
+        _restore_map = self._build_restore_map(data.feature_names)
+        _frozen_at_init = self._features.frozen_mask()
         if data.rls_heat_model:
             self._rls_heat = RLSModel.from_dict(
                 data.rls_heat_model, self._n_model_inputs,
+                restore_map=_restore_map,
+                frozen_at_init=_frozen_at_init,
                 seed_coefficients=self._heat_seeds,
                 coeff_clamps=self._rls_heat_clamps,
                 feature_scales=self._feature_scales,
@@ -2387,6 +2400,8 @@ class PIController:
         if data.rls_cool_model:
             self._rls_cool = RLSModel.from_dict(
                 data.rls_cool_model, self._n_model_inputs,
+                restore_map=_restore_map,
+                frozen_at_init=_frozen_at_init,
                 seed_coefficients=self._cool_seeds,
                 coeff_clamps=self._rls_cool_clamps,
                 feature_scales=self._feature_scales,
@@ -2525,8 +2540,14 @@ class PIController:
         # Seed change detection: if user edited a seed since last save,
         # reset that coefficient to the new seed and increase its uncertainty.
         # Coefficients with unchanged seeds keep their learned values.
-        self._apply_seed_changes(data.heat_seeds_at_learn, self._heat_seeds, self._rls_heat)
-        self._apply_seed_changes(data.cool_seeds_at_learn, self._cool_seeds, self._rls_cool)
+        self._apply_seed_changes(
+            data.heat_seeds_at_learn, self._heat_seeds, self._rls_heat,
+            restore_map=_restore_map,
+        )
+        self._apply_seed_changes(
+            data.cool_seeds_at_learn, self._cool_seeds, self._rls_cool,
+            restore_map=_restore_map,
+        )
         # Restore runtime subsystem toggle states
         self._control_active = data.control_active
         self._pi_ff_enabled = data.ff_enabled
@@ -2657,26 +2678,58 @@ class PIController:
                         old_ki, self._pi_ki, rescale,
                     )
 
+    def _build_restore_map(
+        self, saved_names: list[str] | None
+    ) -> list[int | None] | None:
+        """Map each current feature index → its index in the saved layout.
+
+        Returns None (→ positional restore) when there are no saved names
+        (legacy save) or the layout is unchanged. Otherwise returns a list
+        where entry ``i`` is the saved-vector index feeding current feature
+        ``i``, or None if that feature is new since the save.
+        """
+        current = self._features.names
+        if not saved_names or saved_names == current:
+            return None
+        saved_idx = {name: i for i, name in enumerate(saved_names)}
+        return [saved_idx.get(name) for name in current]
+
     def _apply_seed_changes(
-        self, old_seeds: list[float], new_seeds: list[float], rls_model: RLSModel
+        self,
+        old_seeds: list[float],
+        new_seeds: list[float],
+        rls_model: RLSModel,
+        restore_map: list[int | None] | None = None,
     ) -> None:
         """Detect seed changes and selectively reset affected coefficients.
 
         Compares seeds stored at last persist with current config seeds.
         For each coefficient where the seed changed, reset to new seed
         and increase P diagonal (high uncertainty → fast re-learning).
+
+        ``restore_map`` (from :meth:`_build_restore_map`) aligns the saved
+        seeds to the current layout when a model input was added/removed, so a
+        shifted position doesn't compare a feature against an unrelated
+        neighbour; features new since the save are skipped (already at their
+        fresh seed). None → positional (unchanged layout / legacy save).
         """
         if not old_seeds:
             return  # No stored seeds (first run or pre-seed-detection data)
-        for i in range(min(len(old_seeds), len(new_seeds), rls_model.n)):
-            if abs(old_seeds[i] - new_seeds[i]) > 0.001:
+        n = min(len(new_seeds), rls_model.n)
+        for i in range(n):
+            src = restore_map[i] if restore_map is not None else i
+            if src is None or src >= len(old_seeds):
+                continue  # new feature (or truncated) — keep its fresh seed
+            old_seed = old_seeds[src]
+            if abs(old_seed - new_seeds[i]) > 0.001:
                 scale = rls_model.feature_scales[i]
                 old_val_phys = rls_model.beta[i] / scale
-                rls_model.beta[i] = new_seeds[i] * scale  # Store in normalized space
+                rls_model.beta[i] = new_seeds[i] * scale  # normalized space
                 rls_model.beta_seed[i] = new_seeds[i] * scale
                 _LOGGER.info(
-                    "Seed changed for coefficient %d: %.4f → %.4f (learned was %.4f, reset)",
-                    i, old_seeds[i], new_seeds[i], old_val_phys,
+                    "Seed changed for coefficient %d: %.4f → %.4f "
+                    "(learned was %.4f, reset)",
+                    i, old_seed, new_seeds[i], old_val_phys,
                 )
 
     async def set_temperature(

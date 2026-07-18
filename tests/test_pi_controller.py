@@ -2670,6 +2670,88 @@ class TestG3OutdoorDeltaTauPersistence:
         assert pi2._inputs.outdoor_delta_tau == 0.0
 
 
+class TestG3ModelInputAddLayoutRestore:
+    """R6 — adding a model input must not positionally shift the ToD betas.
+
+    Feature layout is [intercept, outdoor_delta, <model inputs...>, sin_hour,
+    cos_hour] — the ToD sinusoids are a TAIL appended after the model inputs.
+    RLSModel.from_dict's length-mismatch branch does a positional PREFIX copy
+    (stored betas fill the first slots), which assumes new features append at
+    the END. When a model input is added, that assumption breaks: the stored
+    sin_hour/cos_hour betas slide into the new input's slot and each other's,
+    and the new input restores UNFROZEN, bypassing the cold-start freeze.
+    """
+
+    def _config_no_inputs(self):
+        return make_pi_config()
+
+    def _config_one_input(self, seed_heat=0.0, seed_cool=0.0):
+        # seed 0.0 keeps _apply_seed_changes a no-op vs the old ToD 0.0 seed,
+        # so this test isolates the from_dict layout remap.
+        return make_pi_config({
+            "pi_model_inputs": [{
+                "name": "Stove",
+                "entity_id": "input_boolean.stove",
+                "seed_heat": seed_heat,
+                "seed_cool": seed_cool,
+                "lag_tau": 0,
+            }],
+        })
+
+    def test_tod_betas_stay_in_slot_when_input_added(self):
+        """Stored ToD betas restore into the ToD slots, not the new input."""
+        pi = FakePIEntity(self._config_no_inputs())._pi
+        names1 = pi._features.names
+        assert names1 == ["intercept", "outdoor_delta", "sin_hour", "cos_hour"]
+        # Distinctive learned betas (normalized space) + ToD unlocked.
+        pi._rls_heat.beta = [0.10, 0.20, 0.33, 0.44]
+        pi._rls_heat.frozen = [False, False, False, False]
+
+        pi2 = _roundtrip_controller(pi, self._config_one_input())
+        names2 = pi2._features.names
+        assert names2 == [
+            "intercept", "outdoor_delta", "Stove", "sin_hour", "cos_hour",
+        ]
+
+        b = pi2._rls_heat.beta
+        # By-name equivalence: each surviving feature keeps its beta.
+        assert b[names2.index("intercept")] == pytest.approx(0.10)
+        assert b[names2.index("outdoor_delta")] == pytest.approx(0.20)
+        assert b[names2.index("sin_hour")] == pytest.approx(0.33)
+        assert b[names2.index("cos_hour")] == pytest.approx(0.44)
+        # The brand-new input must NOT inherit sin_hour's shifted beta.
+        stove_idx = names2.index("Stove")
+        assert b[stove_idx] == pytest.approx(0.0)  # fresh seed (0.0)
+        assert b[stove_idx] != pytest.approx(0.33)
+
+    def test_new_input_restores_frozen(self):
+        """A never-observed added input restores FROZEN (cold-start mask)."""
+        pi = FakePIEntity(self._config_no_inputs())._pi
+        # ToD unlocked (so their frozen=False must be preserved by name), the
+        # rest of the layout has no model inputs to freeze.
+        pi._rls_heat.beta = [0.10, 0.20, 0.33, 0.44]
+        pi._rls_heat.frozen = [False, False, False, False]
+
+        pi2 = _roundtrip_controller(pi, self._config_one_input())
+        names2 = pi2._features.names
+        stove_idx = names2.index("Stove")
+        # New model input: never observed → must be frozen at init.
+        assert pi2._rls_heat.frozen[stove_idx] is True
+        # ToD features were unlocked → must stay unfrozen after restore.
+        assert pi2._rls_heat.frozen[names2.index("sin_hour")] is False
+        assert pi2._rls_heat.frozen[names2.index("cos_hour")] is False
+
+    def test_same_layout_restore_unchanged(self):
+        """No layout change → betas/frozen restore exactly (regression guard)."""
+        pi = FakePIEntity(self._config_one_input())._pi
+        pi._rls_heat.beta = [0.11, 0.22, 0.55, 0.33, 0.44]
+        pi._rls_heat.frozen = [False, False, True, False, False]
+
+        pi2 = _roundtrip_controller(pi, self._config_one_input())
+        assert pi2._rls_heat.beta == pytest.approx([0.11, 0.22, 0.55, 0.33, 0.44])
+        assert pi2._rls_heat.frozen == [False, False, True, False, False]
+
+
 # ── on_remote_change standalone tests ────────────────────────────────
 
 

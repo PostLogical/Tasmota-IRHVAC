@@ -168,16 +168,52 @@ class RLSModel:
         return result
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any], n_inputs: int, **kwargs: Any) -> RLSModel:
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        n_inputs: int,
+        *,
+        restore_map: list[int | None] | None = None,
+        frozen_at_init: list[bool] | None = None,
+        **kwargs: Any,
+    ) -> RLSModel:
         """Restore model from serialized dict.
 
-        Beta is stored in normalized space. Handles length mismatches
-        when model inputs are added/removed, and feature scale changes
-        (e.g. user edited typical_value between restarts).
+        Beta is stored in normalized space. Handles feature scale changes
+        (e.g. user edited typical_value between restarts) and layout changes
+        (a model input added/removed between restarts).
+
+        ``restore_map[i]`` gives the index in the *stored* vector that feeds
+        current feature ``i`` (or ``None`` for a feature that didn't exist at
+        save time). Supplied only when the layout changed; it remaps betas and
+        frozen flags by identity rather than the legacy positional prefix copy,
+        which assumed new features append at the END — false once the
+        time-of-day sinusoids became a tail after the model inputs, so adding
+        an input positionally shifted the ToD betas into the new input's slot
+        and restored it unfrozen. ``frozen_at_init`` is the current layout's
+        cold-start freeze mask, applied to features new since the save (never
+        observed → must start frozen).
         """
         model = cls(n_inputs, **kwargs)
-        if "beta" in data:
-            beta = data["beta"]
+        beta = data.get("beta")
+        stored_frozen = data.get("frozen")
+        remapped = False
+        if restore_map is not None and beta is not None:
+            for i, src in enumerate(restore_map[:model.n]):
+                if src is not None and src < len(beta):
+                    model.beta[i] = float(beta[src])
+                    if stored_frozen is not None and src < len(stored_frozen):
+                        model.frozen[i] = bool(stored_frozen[src])
+                elif frozen_at_init is not None and i < len(frozen_at_init):
+                    # New feature: keep the constructor-seeded beta, apply
+                    # the cold-start freeze.
+                    model.frozen[i] = bool(frozen_at_init[i])
+            _LOGGER.info(
+                "RLS restore: layout changed, remapped stored coefficients "
+                "by feature identity (%d → %d features)", len(beta), model.n,
+            )
+            remapped = True
+        elif beta is not None:
             if len(beta) == model.n:
                 model.beta = [float(v) for v in beta]
             elif len(beta) < model.n:
@@ -192,10 +228,9 @@ class RLSModel:
                            len(beta), model.n)
         if "observation_count" in data:
             model.observation_count = int(data["observation_count"])
-        if "frozen" in data:
-            frozen = data["frozen"]
-            for i in range(min(len(frozen), model.n)):
-                model.frozen[i] = bool(frozen[i])
+        if stored_frozen is not None and not remapped:
+            for i in range(min(len(stored_frozen), model.n)):
+                model.frozen[i] = bool(stored_frozen[i])
         # Detect feature scale changes and apply similarity transform so
         # beta remains consistent with the new normalization.
         old_scales = data.get("feature_scales")
