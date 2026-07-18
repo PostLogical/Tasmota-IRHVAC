@@ -75,6 +75,45 @@ class AnomalyEvent:
     current_c: float = 0.0
     desired_c: float = 0.0
 
+    def as_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dict for restart persistence.
+
+        The detector's fired-state is already persisted alongside CUSUM
+        accumulators; this lets the queued *event* it produced survive the
+        same restart so the next batch drain can still surface it to HA
+        Repairs. Wall-clock datetimes go out as ISO-8601 (the drain reads
+        start_time/end_time); monotonic times reset across restart and are
+        not read post-restore, so they persist as bare floats.
+        """
+        return {
+            "start_time": self.start_time.isoformat(),
+            "start_mono": self.start_mono,
+            "end_time": self.end_time.isoformat(),
+            "end_mono": self.end_mono,
+            "tick_count": self.tick_count,
+            "mean_residual": self.mean_residual,
+            "peak_cusum": self.peak_cusum,
+            "mode": self.mode,
+            "current_c": self.current_c,
+            "desired_c": self.desired_c,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AnomalyEvent:
+        """Rehydrate from :meth:`as_dict`."""
+        return cls(
+            start_time=datetime.fromisoformat(data["start_time"]),
+            start_mono=float(data.get("start_mono", 0.0)),
+            end_time=datetime.fromisoformat(data["end_time"]),
+            end_mono=float(data.get("end_mono", 0.0)),
+            tick_count=int(data.get("tick_count", 1)),
+            mean_residual=float(data["mean_residual"]),
+            peak_cusum=float(data["peak_cusum"]),
+            mode=str(data["mode"]),
+            current_c=float(data.get("current_c", 0.0)),
+            desired_c=float(data.get("desired_c", 0.0)),
+        )
+
     @property
     def sign_matches_mode(self) -> bool:
         """True when residual sign indicates additive-in-mode disturbance.

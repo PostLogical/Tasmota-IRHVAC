@@ -2517,6 +2517,101 @@ class TestExtraStoredDataFullRestore:
         assert pi._inputs.filtered[0] == 0.75
 
 
+# ── G3: restart / persistence behavioral-equivalence (R5 + R6 + R7) ──
+#
+# These three bugs only manifest across a serialize → restart → rehydrate
+# cycle — a path the bench never exercises (it starts fresh). The existing
+# restore tests above assert that a *value* is read back; these assert the
+# *behavioral property* that value is supposed to guarantee still holds in
+# the rehydrated controller. See local/audit/07_remediation_process.md.
+
+
+def _roundtrip_controller(pi_src, dest_config):
+    """Serialize a live controller and rehydrate into a fresh one.
+
+    Mirrors the production save → restart → restore cycle exactly, INCLUDING
+    the JSON boundary (``as_dict`` → ``from_dict``) — so a field that never
+    reaches ``as_dict`` is dropped here just as it is in production.
+    ``dest_config`` may differ from the source config (e.g. a model input
+    added between restarts) to exercise the layout-change restore paths.
+    """
+    data = pi_src.get_extra_stored_data()
+    assert data is not None
+    restored = PIExtraStoredData.from_dict(data.as_dict())
+    assert restored is not None
+    pi2 = FakePIEntity(dest_config)._pi
+    pi2.restore_extra_stored_data(restored)
+    return pi2
+
+
+class TestG3AnomalyQueuePersistence:
+    """R7 — CUSUM anomaly queue must survive restart, like the detector state.
+
+    The detector's fired-state (S⁺/S⁻, cooldown, residual window) is already
+    persisted so a restart won't re-emit or re-warm-up. But the AnomalyEvent
+    queue those detections feed — the actionable evidence drained into HA
+    Repairs at batch time — was NOT persisted. A restart in the up-to-12h gap
+    between batches discards the evidence while retaining the detector's
+    "already fired" state, so the anomaly is never surfaced and the
+    contaminated observations stay in the persisted WLS buffer.
+    """
+
+    def _make_event(self, mono):
+        from custom_components.tasmota_irhvac.pi.health_checks import AnomalyEvent
+        from homeassistant.util import dt as dt_util
+        now = dt_util.utcnow()
+        return AnomalyEvent(
+            start_time=now,
+            start_mono=mono,
+            end_time=now,
+            end_mono=mono,
+            tick_count=1,
+            mean_residual=-0.8,
+            peak_cusum=5.2,
+            mode="heat",
+            current_c=23.5,
+            desired_c=22.0,
+        ), now
+
+    def test_queued_anomaly_survives_restart(self):
+        """A detection queued between batches survives save → restore.
+
+        Spec: the drain (_check_tuning_health) builds the Repairs payload
+        from start_time/end_time/mode/mean_residual/peak_cusum and filters
+        with repair_qualifies(current_c/desired_c). Every field the drain
+        reads must round-trip, or the anomaly is silently lost.
+        """
+        config = make_pi_config()
+        pi = FakePIEntity(config)._pi
+        event, now = self._make_event(mono=123.0)
+        pi._anomaly_events.append(event)
+
+        pi2 = _roundtrip_controller(pi, make_pi_config())
+
+        assert len(pi2._anomaly_events) == 1
+        ev = pi2._anomaly_events[0]
+        assert ev.mode == "heat"
+        assert ev.mean_residual == pytest.approx(-0.8)
+        assert ev.peak_cusum == pytest.approx(5.2)
+        assert ev.current_c == pytest.approx(23.5)
+        assert ev.desired_c == pytest.approx(22.0)
+        assert ev.tick_count == 1
+        # Wall-clock window drives the Repairs payload (start_wall/end_wall).
+        assert ev.start_time == now
+        assert ev.end_time == now
+        # repair_qualifies must reach the same verdict after restore.
+        from custom_components.tasmota_irhvac.pi.health_checks import (
+            repair_qualifies,
+        )
+        assert repair_qualifies(ev) == repair_qualifies(event)
+
+    def test_empty_queue_roundtrips_clean(self):
+        """No anomalies → empty queue restores empty (no spurious event)."""
+        pi = FakePIEntity(make_pi_config())._pi
+        assert pi._anomaly_events == []
+        pi2 = _roundtrip_controller(pi, make_pi_config())
+        assert pi2._anomaly_events == []
+
 
 # ── on_remote_change standalone tests ────────────────────────────────
 

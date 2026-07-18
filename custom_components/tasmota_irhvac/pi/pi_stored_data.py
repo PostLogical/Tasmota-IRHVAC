@@ -99,6 +99,13 @@ class PIExtraStoredData(ExtraStoredData):
     # because monotonic time resets on restart; restored entries get
     # re-stamped at restore time with a recent-but-eviction-safe mono.
     cusum_window_residuals: list[float] = dataclasses.field(default_factory=list)
+    # Queued AnomalyEvents awaiting the next batch-time drain into HA Repairs.
+    # The CUSUM *detector* state above is persisted so a restart doesn't
+    # re-emit or re-warm-up; without persisting the *events* it produced, a
+    # restart in the up-to-12h gap between batches silently drops the
+    # actionable evidence while the detector still believes it fired.  Each
+    # entry is an ``AnomalyEvent.as_dict()``.
+    anomaly_events: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
@@ -158,6 +165,7 @@ class PIExtraStoredData(ExtraStoredData):
             "cusum_s_neg": self.cusum_s_neg,
             "cusum_cooldown_until_epoch": self.cusum_cooldown_until_epoch,
             "cusum_window_residuals": self.cusum_window_residuals,
+            "anomaly_events": self.anomaly_events,
         }
 
     @classmethod
@@ -235,6 +243,7 @@ class PIExtraStoredData(ExtraStoredData):
                 cusum_window_residuals=[
                     float(r) for r in restored.get("cusum_window_residuals", [])
                 ],
+                anomaly_events=list(restored.get("anomaly_events", [])),
             )
         except (KeyError, ValueError, TypeError, AttributeError):
             # Returning None lets callers fall through to the next

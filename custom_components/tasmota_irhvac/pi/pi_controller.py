@@ -2342,6 +2342,10 @@ class PIController:
             # residuals are timestamped to now on load so they evict over
             # the next 12h window, providing warm σ̂ through the transition.
             cusum_window_residuals=[r for _, r in self._cusum_state.window],
+            # Queued detections not yet drained into HA Repairs.  Persisted
+            # so a restart between batches doesn't discard the actionable
+            # evidence while the detector's fired-state (above) survives.
+            anomaly_events=[e.as_dict() for e in self._anomaly_events],
         )
 
     def restore_extra_stored_data(self, data: PIExtraStoredData) -> None:
@@ -2555,6 +2559,22 @@ class PIController:
             self._cusum_state.window.extend(
                 (restore_mono, float(r)) for r in data.cusum_window_residuals
             )
+        # Restore the queued anomaly events so a restart between batches
+        # doesn't drop detections the next drain would surface to Repairs.
+        # Corrupt entries are skipped individually rather than failing the
+        # whole restore (a lost repair notification is recoverable; losing
+        # all restored state is not).
+        if data.anomaly_events:
+            restored_events: list[AnomalyEvent] = []
+            for raw in data.anomaly_events:
+                try:
+                    restored_events.append(AnomalyEvent.from_dict(raw))
+                except (KeyError, ValueError, TypeError):
+                    _LOGGER.warning(
+                        "%sDropping unparseable persisted anomaly event: %s",
+                        self._log_prefix, raw,
+                    )
+            self._anomaly_events = restored_events
         # Restore lag filter states
         if data.lag_filter_states:
             self._inputs.restore_lag_states(data.lag_filter_states)
