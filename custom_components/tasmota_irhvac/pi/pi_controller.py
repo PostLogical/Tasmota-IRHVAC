@@ -2220,48 +2220,14 @@ class PIController:
         is_cooling = self._entity._attr_hvac_mode in (HVACMode.COOL, HVACMode.DRY)
         return self._observation_buffer_cool if is_cooling else self._observation_buffer_heat
 
-    @property
-    def buffer_eligible(self) -> int:
-        """Count of eligible (unclamped, low-rate) observations in the active buffer."""
-        obs = self._active_buffer.get_all()
-        return sum(1 for o in obs if not o.clamped and abs(o.room_rate) < 0.02)
-
-    @property
-    def buffer_total(self) -> int:
-        """Total observations in the active mode's buffer."""
-        return len(self._active_buffer)
-
-    @property
-    def buffer_oldest_age_hours(self) -> float | None:
-        """Age of the oldest observation in hours, or None if buffer is empty.
-
-        Uses ``Observation.wall_time`` (UTC epoch) and the wall-clock
-        ``utcnow`` provider. Using OS-monotonic ``self._monotonic()`` /
-        ``o.timestamp`` would under-report age across host reboots — the
-        oldest obs's mono is from a prior boot, while ``now_mono`` is from
-        the current boot, so ``now - oldest`` becomes negative or trivial.
-        """
-        obs = self._active_buffer.get_all()
-        if not obs:
-            return None
-        now_wall = self._utcnow_fn().timestamp()
-        oldest_wall = min(o.wall_time for o in obs)
-        return round((now_wall - oldest_wall) / 3600, 1)
-
-    @property
-    def buffer_leverage_max(self) -> float | None:
-        """Maximum leverage score in the active buffer, or None if empty."""
-        scores = self._active_buffer.get_leverage_scores()
-        if not scores:
-            return None
-        return round(max(scores), 6)
-
-    @property
-    def batch_outliers_excluded(self) -> int | None:
-        """Number of outliers excluded in the most recent batch run."""
-        if self._last_batch_result is None:
-            return None
-        return self._last_batch_result.n_outliers_excluded
+    # The per-value buffer/batch sensor stats (total / eligible /
+    # oldest_age_hours / leverage_max / batch_outliers_excluded) are no
+    # longer exposed as live properties: the sensors read them from the
+    # TickOutput snapshot instead (``_buf_snap`` in ``_build_tick_output``
+    # for the buffer stats; ``batch_learning.n_outliers_excluded`` for
+    # outliers), completing tick-first Stage 7c. Do not re-add getattr
+    # wrappers here — that is the drift pattern F#2/F#3 removed.
+    # ``_active_buffer`` stays: still used by the batch/tick path.
 
     # ── Hook methods (called by climate entity) ──────────────────────
 

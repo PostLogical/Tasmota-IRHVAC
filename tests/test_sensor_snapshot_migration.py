@@ -114,6 +114,47 @@ METRIC_FIELD = {
 # change.
 SNAPSHOT_ROUND = {"pi_integral": 3, "ff_offset": 2}
 
+# The 5 sensor-only live properties deleted in the same change. After
+# deletion getattr(pi, ...) no longer resolves them, so the differential
+# oracle recomputes the reference from the surviving primitives
+# (`_active_buffer` / `_last_batch_result`) — the exact logic the deleted
+# properties held, now independent of `_buf_snap` so this stays a genuine
+# cross-check of the snapshot builder rather than a tautology.
+DELETED_PROPS = {
+    "buffer_eligible",
+    "buffer_total",
+    "buffer_oldest_age_hours",
+    "buffer_leverage_max",
+    "batch_outliers_excluded",
+}
+
+
+def _old_reference(pi, key):
+    """Reference value for a deleted-property descriptor, computed from
+    surviving controller primitives (mirrors the removed property)."""
+    if key == "buffer_total":
+        return len(pi._active_buffer)
+    if key == "buffer_eligible":
+        return sum(
+            1 for o in pi._active_buffer.get_all()
+            if not o.clamped and abs(o.room_rate) < 0.02
+        )
+    if key == "buffer_oldest_age_hours":
+        obs = pi._active_buffer.get_all()
+        if not obs:
+            return None
+        now_wall = pi._utcnow_fn().timestamp()
+        return round((now_wall - min(o.wall_time for o in obs)) / 3600, 1)
+    if key == "buffer_leverage_max":
+        scores = pi._active_buffer.get_leverage_scores()
+        return round(max(scores), 6) if scores else None
+    if key == "batch_outliers_excluded":
+        return (
+            pi._last_batch_result.n_outliers_excluded
+            if pi._last_batch_result is not None else None
+        )
+    raise AssertionError(f"no reference for {key}")
+
 
 async def _driven(hass, setup_pi_integration, mode):
     """Build a PI entity, populate the lost-attr metrics with distinct
@@ -205,7 +246,12 @@ async def test_sensor_reads_match_live_both_modes(
 
     for key, old_attr in OLD_ATTR.items():
         new = sensors[key].native_value
-        old = getattr(pi, old_attr, None)
+        # For the 5 deleted properties the live attr no longer resolves;
+        # recompute the reference from surviving primitives instead.
+        old = (
+            _old_reference(pi, key) if key in DELETED_PROPS
+            else getattr(pi, old_attr, None)
+        )
 
         if key in BROKEN:
             assert old is None, f"{key}: expected live attr absent, got {old!r}"

@@ -8393,9 +8393,13 @@ class TestBufferOldestAgeHoursCrossReboot:
 
         # Inject wall-clock now.
         pi._utcnow_fn = lambda: datetime.fromtimestamp(wall_now, tz=timezone.utc)
-        # Heat is the active buffer by default for FakePIEntity.
-        pi._attr_hvac_mode = entity._attr_hvac_mode  # ensure active path
-        age = pi.buffer_oldest_age_hours
+        # Heat is the active buffer by default for FakePIEntity. The
+        # oldest-age computation now lives in the tick snapshot (_buf_snap);
+        # publish a tick and read the snapshot consumers see (the
+        # buffer_oldest_age_hours property was retired when the sensors
+        # moved to the snapshot, Stage 7c completion).
+        pi.fire_dispatcher()
+        age = pi.last_tick.observation_buffer_heat.oldest_age_hours
         assert age is not None
         # Oldest by wall_time is the pre-reboot obs (25h ago).
         assert age == 25.0, (

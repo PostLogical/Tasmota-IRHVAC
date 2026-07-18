@@ -4431,8 +4431,11 @@ class TestPIControllerPropertyGaps:
         entry = await setup_pi_integration()
         entity = get_climate_entity(hass, entry)
         pi = entity._pi
-        # Fresh controller has empty buffer
-        result = pi.buffer_leverage_max
+        # Fresh controller has empty buffer. Leverage-max now lives in the
+        # tick snapshot (_buf_snap); the buffer_leverage_max property was
+        # retired when the sensors moved to the snapshot.
+        pi.fire_dispatcher()
+        result = pi.last_tick.observation_buffer_heat.leverage_max
         # Could be None (empty) or a value if somehow populated
         assert result is None or isinstance(result, float)
 
@@ -4451,7 +4454,8 @@ class TestPIControllerPropertyGaps:
                 outdoor_temp_c=20.0 + float(i), room_rate=0.0,
                 raw_readings={}, clamped=False,
             ))
-        result = pi.buffer_leverage_max
+        pi.fire_dispatcher()
+        result = pi.last_tick.observation_buffer_heat.leverage_max
         assert isinstance(result, float)
         assert result > 0.0
 
@@ -4461,7 +4465,10 @@ class TestPIControllerPropertyGaps:
         entry = await setup_pi_integration()
         entity = get_climate_entity(hass, entry)
         pi = entity._pi
-        assert pi.batch_outliers_excluded is None
+        # No batch result → batch_learning snapshot is None → the
+        # (retired) batch_outliers_excluded sensor reads None.
+        pi.fire_dispatcher()
+        assert pi.last_tick.batch_learning is None
 
     @pytest.mark.asyncio
     async def test_pi_tick_inner_off_mode_resets(self, hass, setup_pi_integration):
@@ -5115,7 +5122,8 @@ class TestTauEstimatorGaps:
             residual_rms=0.5, max_coeff_change_pct=10.0,
             recommend_update=False, n_outliers_excluded=3,
         )
-        assert pi.batch_outliers_excluded == 3
+        pi.fire_dispatcher()
+        assert pi.last_tick.batch_learning.n_outliers_excluded == 3
 
     # ── Climate recovery path gaps ──
 
