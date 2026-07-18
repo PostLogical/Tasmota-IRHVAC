@@ -38,7 +38,7 @@ import pytest
 
 from homeassistant.components.climate import HVACMode
 
-from custom_components.tasmota_irhvac.pi.batch_learning import BatchResult
+from custom_components.tasmota_irhvac.pi.batch_learning import BatchResult, is_fit_eligible
 from custom_components.tasmota_irhvac.sensor import (
     PI_SENSOR_DESCRIPTIONS,
     TasmotaIrhvacPISensor,
@@ -135,9 +135,12 @@ def _old_reference(pi, key):
     if key == "buffer_total":
         return len(pi._active_buffer)
     if key == "buffer_eligible":
+        # Post rate-ceiling single-source: buffer_eligible tracks the fit's
+        # own admission predicate (is_fit_eligible), not the old bare-0.02
+        # count. The oracle mirrors that decided definition so the snapshot
+        # differential still verifies the read path carries the intended value.
         return sum(
-            1 for o in pi._active_buffer.get_all()
-            if not o.clamped and abs(o.room_rate) < 0.02
+            1 for o in pi._active_buffer.get_all() if is_fit_eligible(o)
         )
     if key == "buffer_oldest_age_hours":
         obs = pi._active_buffer.get_all()

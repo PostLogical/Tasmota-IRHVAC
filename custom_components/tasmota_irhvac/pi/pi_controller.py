@@ -40,7 +40,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 import math
 
-from .batch_learning import BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
+from .batch_learning import WLS_FIT_RATE_CEILING, BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, is_fit_eligible, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
 from .greybox_buffer import GreyboxBuffer
 from .greybox_observer import (
     GreyboxBridgeResult,
@@ -246,6 +246,13 @@ BATCH_WLS_HOURS: tuple[int, ...] = (7, 19)
 # 7th day fires; the half-day buffer absorbs clock-drift / startup-timing
 # edge cases.
 GREYBOX_MIN_INTERVAL_SECONDS: float = 7.0 * 24 * 3600.0
+
+# |room_temp_rate| ceiling (°C/min) for the obs_integral_settled flag — a
+# compound *live-rate* settledness check on the current-tick rate (not an
+# observation's stored room_rate). Distinct question from FF-fit eligibility
+# (WLS_FIT_RATE_CEILING); it happens to share the 0.02 pre-B literal but is
+# named separately so the two cannot be accidentally coupled.
+SETTLED_LIVE_RATE_CEILING: float = 0.02
 
 
 class PIController:
@@ -1036,8 +1043,9 @@ class PIController:
         # so the extra observations at 0.10 marginally help β identification.
         # Under evaluation pending characterization under realistic disturbances
         # (window/door/occupant loads that may correlate with a regressor) —
-        # see future_work #159.
-        self._wls_admission_rate_threshold: float = 0.10
+        # see future_work #159. Single-sourced from batch_learning so the gate
+        # and the fit share one ceiling; #159 moves WLS_FIT_RATE_CEILING alone.
+        self._wls_admission_rate_threshold: float = WLS_FIT_RATE_CEILING
 
         # ── Tick-first contract state ───────────────────────────────
         # Per-tick context populated during tick(); read by _build_tick_output().
@@ -1397,7 +1405,11 @@ class PIController:
         )
         result = weighted_least_squares(
             observations, n_features=rls.n, current_beta=current_phys,
-            room_rate_threshold=0.02, min_observations=20,
+            # Production sources the fit ceiling directly (multiplier=1.0) so
+            # it is the single-sourced WLS_FIT_RATE_CEILING, not a 0.02×5.0
+            # product. The A/B harness still sweeps the two knobs separately.
+            room_rate_threshold=WLS_FIT_RATE_CEILING,
+            admission_outlier_multiplier=1.0, min_observations=20,
             feature_order=self._feature_order,
             model_inputs=self._inputs.model_inputs,
             frozen_features=frozen_set,
@@ -1758,11 +1770,9 @@ class PIController:
             )
 
         # Compute and cache κ before blending (needed for per-feature caps).
-        n_eligible = sum(
-            1 for o in buffer.get_all()
-            if not o.clamped
-            and abs(o.room_rate) < 0.02
-        )
+        # Gate on the fit-eligible count so κ is computed over the same regime
+        # the fit will use (is_fit_eligible = the single-sourced predicate).
+        n_eligible = sum(1 for o in buffer.get_all() if is_fit_eligible(o))
         if n_eligible >= 2 * buffer.n_features:
             kappa = buffer.compute_condition_number()
             self._cached_kappa = kappa if not math.isinf(kappa) else None
@@ -2098,14 +2108,11 @@ class PIController:
         # ── Belsley VDP collinearity diagnostic ──
         # Compute per-variable variance decomposition to identify which
         # features share ill-conditioned components.  Cached for the
-        # multicollinearity repair check.
+        # multicollinearity repair check. Belsley (1980) VDP decomposes
+        # Var(β̂) over the *actual* fit design matrix, so eligibility must match
+        # the fit's → is_fit_eligible (the single-sourced predicate).
         coeff_names_vdp = self._features.names
-        eligible = [
-            o for o in observations
-            if not o.clamped
-            and abs(o.room_rate) < 0.02
-            and o.hp_setpoint is not None
-        ]
+        eligible = [o for o in observations if is_fit_eligible(o)]
         if len(eligible) >= 2 * rls.n:
             vdp_X: list[list[float]] = []
             for o in eligible:
@@ -3374,7 +3381,10 @@ class PIController:
             partial_frozen = current_frozen - {i}
             partial = weighted_least_squares(
                 observations, n_features=n, current_beta=current_phys,
-                room_rate_threshold=0.02, min_observations=20,
+                # Match the production fit's ceiling encoding (see primary call
+                # site) so the feature-unlock partial fit sees the same regime.
+                room_rate_threshold=WLS_FIT_RATE_CEILING,
+                admission_outlier_multiplier=1.0, min_observations=20,
                 feature_order=self._feature_order,
                 model_inputs=self._inputs.model_inputs,
                 frozen_features=partial_frozen,
@@ -5017,9 +5027,10 @@ class PIController:
         # heavies live in DiagnosticsBundle).
         def _buf_snap(buf: DiversityAwareBuffer) -> ObservationBufferSnapshot:
             obs = buf.get_all()
-            n_eligible = sum(
-                1 for o in obs if not o.clamped and abs(o.room_rate) < 0.02
-            )
+            # buffer_eligible reports "what the next fit will admit" — same
+            # predicate the fit uses, so the sensor tracks fit eligibility
+            # through future threshold changes instead of a stale literal.
+            n_eligible = sum(1 for o in obs if is_fit_eligible(o))
             scores = buf.get_leverage_scores()
             lev_min = round(min(scores), 6) if scores else None
             lev_med = round(sorted(scores)[len(scores) // 2], 6) if scores else None
@@ -5241,9 +5252,9 @@ class PIController:
         """
         coeff_names = self._coeff_names()
         obs = buf.get_all()
-        n_eligible = sum(
-            1 for o in obs if not o.clamped and abs(o.room_rate) < 0.02
-        )
+        # Fit-eligible count for the feature_active / coeff diagnostics —
+        # single-sourced predicate so it matches the fit's regime.
+        n_eligible = sum(1 for o in obs if is_fit_eligible(o))
         n_features = buf.n_features
         feature_active: dict[str, int] = {}
         mi_start = self._features.model_input_start
@@ -7399,7 +7410,7 @@ class PIController:
             obs_output_change = obs_integral_change * self._pi_ki
             obs_integral_settled = (
                 obs_output_change < 0.045
-                and abs(self._room_temp_rate) < 0.02
+                and abs(self._room_temp_rate) < SETTLED_LIVE_RATE_CEILING
             )
             obs_seconds_since_sp = (
                 now_mono - self._last_setpoint_change_time
@@ -7467,9 +7478,9 @@ class PIController:
                 # Workstream B context: with room_rate as a regressor (B1.5),
                 # transients ARE the signal β_storage needs to identify. This
                 # gate must be relaxed (or removed) for B's storage term to do
-                # what it was designed for. Threshold now driven by
-                # ``self._wls_admission_rate_threshold`` (default 0.02 = pre-B);
-                # study sweeps and Workstream B integration set it higher.
+                # what it was designed for. Threshold now single-sourced from
+                # ``self._wls_admission_rate_threshold`` (= WLS_FIT_RATE_CEILING,
+                # currently 0.10 post-B); #159 moves that one constant.
                 upstream_rej = "non_equilibrium"
             else:
                 active_buffer = self._observation_buffer_heat if is_heating else self._observation_buffer_cool

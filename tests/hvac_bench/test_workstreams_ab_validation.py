@@ -603,23 +603,33 @@ class TestStep0_GateVerification:
         on any bench execution. Documented here so the human reading the
         failure knows whether the bug returned.
         """
+        import inspect
+
         from custom_components.tasmota_irhvac.pi.pi_controller import (
             PIController,
         )
-        # Read the class-default by instantiating the smallest possible
-        # PIController via the bench's existing adapter path. Cheaper than
-        # spinning up a full bench just to read one constant.
-        # If this attribute disappears or its value diverges, every other
+        from custom_components.tasmota_irhvac.pi.batch_learning import (
+            WLS_FIT_RATE_CEILING,
+        )
+        # The gate is now single-sourced from WLS_FIT_RATE_CEILING (rate-
+        # ceiling single-source pass): __init__ sets the field to the constant
+        # rather than a bare 0.10 literal. Assert both the effective value and
+        # the wiring, so this tripwire still fires if the premise regresses.
+        # If the value diverges from 0.10 or the wiring breaks, every other
         # Workstream-B test below loses its premise.
-        import inspect
+        assert WLS_FIT_RATE_CEILING == 0.10, (
+            f"WLS_FIT_RATE_CEILING is {WLS_FIT_RATE_CEILING}, not 0.10. "
+            "Workstream B's premise (relaxed buffer admission) is violated; "
+            "all B measurements below are meaningless until the gate is fixed."
+        )
         src = inspect.getsource(PIController.__init__)
-        # The grep is intentionally narrow: we want the literal default,
-        # not just "it exists somewhere".
-        assert "self._wls_admission_rate_threshold: float = 0.10" in src, (
-            "Upstream gate is not at 0.10 in PIController.__init__. "
-            "Workstream B's premise (relaxed buffer admission) is "
-            "violated; all B measurements below are meaningless until the "
-            "gate is fixed."
+        assert (
+            "self._wls_admission_rate_threshold: float = WLS_FIT_RATE_CEILING"
+            in src
+        ), (
+            "Upstream gate is no longer wired to WLS_FIT_RATE_CEILING in "
+            "PIController.__init__ — the single source and the runtime gate "
+            "may have drifted apart."
         )
 
     def test_buffer_contains_transients_under_relaxed_gate(

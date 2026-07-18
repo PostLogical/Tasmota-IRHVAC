@@ -172,6 +172,37 @@ INFO_MATRIX_REGULARIZATION = 1e-4
 # decay differs.
 HAC_T_CORR_MIN = 60.0
 
+# ── Near-equilibrium |room_rate| ceilings (°C/min) ───────────────────────
+# One physical notion — "how close to thermal equilibrium must an observation
+# be to be trusted?" — was historically expressed as a single literal (0.02,
+# the pre-Workstream-B equilibrium threshold) copy-pasted across sites that
+# actually ask *different* questions. These constants name each question once
+# so the value of each can move on its own merits.
+#
+# WLS_FIT_RATE_CEILING is the production FF-fit rate ceiling: the |room_rate|
+# above which an observation is rejected from the steady-state FF fit (and
+# from upstream buffer admission). B5 relaxed the effective ceiling 0.02→0.10
+# (a "sensor-glitch" reframe justified by the since-removed room_rate
+# regressor); 0.10 was consciously kept pending future_work #159
+# ("Characterize optimal WLS admission gate threshold under realistic
+# disturbances"). This is the SINGLE source for the production ceiling — the
+# admission gate and the production fit call sites both reference it, so #159
+# is a one-line change here rather than a multi-site archaeology dig.
+# NOTE: weighted_least_squares still takes room_rate_threshold +
+# admission_outlier_multiplier as independent knobs — the A/B validation
+# harness (tests/hvac_bench/test_workstreams_ab_validation.py) sweeps them to
+# replay the pre-B (mult=1.0) ↔ post-B (mult=5.0) comparison. Production
+# passes room_rate_threshold=WLS_FIT_RATE_CEILING, multiplier=1.0 so the
+# effective ceiling is this constant directly, not a 0.02×5.0 product.
+WLS_FIT_RATE_CEILING = 0.10
+
+# TOD_RESIDUAL_RATE_CEILING gates analyze_residuals_by_hour: a *steady-state*
+# residual/misspecification test that legitimately wants a tighter (near-
+# equilibrium) subset than the fit's admission band, so transient dynamics the
+# static model omits don't manufacture spurious time-of-day bias. Distinct
+# question → own constant; kept at the historical 0.02 pending its own review.
+TOD_RESIDUAL_RATE_CEILING = 0.02
+
 
 # ── Cadence-invariant statistics: HAC std_err + ESS ─────────────────────
 #
@@ -2496,6 +2527,34 @@ def _solve_fwl(
     return beta, std_err
 
 
+def is_fit_eligible(
+    o: Observation, rate_ceiling: float = WLS_FIT_RATE_CEILING
+) -> bool:
+    """Is this observation admissible to the steady-state FF (WLS) fit?
+
+    Single source of truth for FF-fit eligibility. An observation is admitted
+    when it is unclamped, has a usable HP setpoint, is near enough to thermal
+    equilibrium (``|room_rate| < rate_ceiling``), and its HP contribution is
+    not flagged uncertain. This is the *first-stage* admission predicate — the
+    fit further partitions the admitted set by feature completeness (see
+    ``weighted_least_squares`` Phase 1), so a count of admitted observations is
+    "what the next fit will admit", not the exact solved N (that is
+    ``BatchResult.n_eligible``).
+
+    ``rate_ceiling`` defaults to the production ``WLS_FIT_RATE_CEILING`` so
+    diagnostics/gates track production fit behavior. ``weighted_least_squares``
+    passes its own effective ceiling
+    (``room_rate_threshold × admission_outlier_multiplier``) so the A/B
+    validation harness stays free to sweep those knobs independently.
+    """
+    return (
+        not o.clamped
+        and o.hp_setpoint is not None
+        and abs(o.room_rate) < rate_ceiling
+        and not o.hp_contribution_uncertain
+    )
+
+
 def weighted_least_squares(
     observations: list[Observation],
     n_features: int,
@@ -2558,13 +2617,7 @@ def weighted_least_squares(
     # the pre-B equilibrium-only filter (|room_rate| < threshold). Removed the
     # 0.1 floor from initial B5 — study sweep needs to vary this knob freely.
     _outlier_room_rate = room_rate_threshold * admission_outlier_multiplier
-    eligible = [
-        o for o in observations
-        if not o.clamped
-        and o.hp_setpoint is not None
-        and abs(o.room_rate) < _outlier_room_rate
-        and not o.hp_contribution_uncertain
-    ]
+    eligible = [o for o in observations if is_fit_eligible(o, _outlier_room_rate)]
 
     if len(eligible) < min_observations:
         return None
@@ -2584,15 +2637,19 @@ def weighted_least_squares(
         assert o.hp_setpoint is not None
         y_base.append(o.hp_setpoint - o.current_c)
     # Workstream B6: weighting parameterized via use_uniform_weights.
-    # Default False: rate-proxy weighting w = 1/(1+(rate/threshold)²) — acts as
-    # an implicit noise-proxy weight (finite-difference dT/dt amplifies sensor
+    # use_uniform_weights=False: rate-proxy weighting w = 1/(1+(rate/threshold)²)
+    # — an implicit noise-proxy weight (finite-difference dT/dt amplifies sensor
     # noise as σ_rate ≈ √2·σ_sensor/Δt, so high-|rate| observations carry more
-    # measurement noise).
-    # use_uniform_weights=True: equal weight w=1.0. Initial B6 intent — with
-    # room_rate as a regressor (B1.5), transients aren't confounders. Reverted
-    # after B7 review showed this admitted noisier observations equally,
-    # degrading β std errors → propagated to greybox / κ-gate failures.
-    # Study sweep uses this knob to compare side-by-side.
+    # measurement noise). Its knee scale IS room_rate_threshold — never a
+    # separately-chosen value; when B5 relaxed the cliff via the multiplier the
+    # knee kept the un-relaxed base, so it is the pre-B fossil, not a tuned scale.
+    # use_uniform_weights=True (the default): equal weight w=1.0.
+    # ⚠️ DEAD BRANCH: no caller anywhere (production or tests) passes
+    # use_uniform_weights=False — the non-uniform branch below is currently
+    # unreachable, so its knee scale affects nothing. The rate-proxy weighting
+    # was scaffolding for B1.5's room_rate storage regressor, which was removed
+    # (54af100); reviving it (and whether the knee should track the ceiling)
+    # is a separate item, not this single-source pass.
     if use_uniform_weights:
         w_base = [1.0] * m_base
     else:
@@ -4286,7 +4343,7 @@ def analyze_residuals_by_hour(
     observations: list[Observation],
     beta: list[float],
     n_features: int,
-    room_rate_threshold: float = 0.02,
+    room_rate_threshold: float = TOD_RESIDUAL_RATE_CEILING,
     min_obs_per_hour: int = 5,
     residual_threshold: float = 0.5,
     feature_order: list[str] | None = None,
