@@ -1,4 +1,28 @@
-"""HA Repairs fix flows for Tasmota IRHVAC."""
+"""HA Repairs fix flows for Tasmota IRHVAC.
+
+Propagation invariant (R12)
+---------------------------
+Options written outside the options flow do NOT reach the running controller.
+`OptionsFlowWithReload` (config_flow.py) reloads the entry only on options-flow
+completion, and HA forbids registering an entry update listener alongside it
+(runtime-enforced: ValueError in config_entries.py). Repairs bypass the options
+flow, so a bare `async_update_entry` leaves the live controller on the stale
+value until an unrelated restart — and the health check that raised the issue
+keeps reading the stale in-memory value and re-firing.
+
+Every fix flow must therefore reach the controller by exactly one of two paths,
+never both:
+
+  * push-to-runtime — mutate the live controller directly (SaveSeeds via
+    `apply_saved_seeds`, AnomalousObservation via `exclude_observations_by_time`,
+    AutoPerturbStall via `perturb_now`). These MUST NOT schedule a reload — a
+    reload would discard the in-place mutation.
+  * write-then-reload — persist to `entry.options` then
+    `async_schedule_reload(entry_id)`. The controller rebuilds from the new
+    options; all learned PI state survives via the autosave round-trip in
+    `async_will_remove_from_hass` → `async_added_to_hass`. Used by the two flows
+    that only touch config (SlopeDivergence, HighIntegralTuning).
+"""
 
 from __future__ import annotations
 
@@ -126,6 +150,8 @@ class SlopeDivergenceRepairFlow(RepairsFlow):
             )
             new_options = {**entry.options, conf_key: round(self._learned, 4)}
             self.hass.config_entries.async_update_entry(entry, options=new_options)
+            # write-then-reload (see module docstring): reach the live controller.
+            self.hass.config_entries.async_schedule_reload(self._entry_id)
 
             _LOGGER.info(
                 "Repair flow: updated %s slope from %.4f to %.4f for %s",
@@ -173,6 +199,12 @@ class HighIntegralTuningRepairFlow(RepairsFlow):
 
             new_options = {**entry.options, CONF_PI_KI: round(self._suggested_ki, 3)}
             self.hass.config_entries.async_update_entry(entry, options=new_options)
+            # write-then-reload (see module docstring): reach the live controller.
+            # NOTE: under default (IMC) config, CONF_PI_KI is not consumed by the
+            # controller (see R11) — reload propagates the write but the effective
+            # gain is unchanged until R11 is resolved. It IS consumed on legacy
+            # manual-gain installs (pi_tau_estimate == 0), where reload applies it.
+            self.hass.config_entries.async_schedule_reload(self._entry_id)
 
             _LOGGER.info(
                 "Repair flow: updated Ki from %.3f to %.3f for %s",

@@ -403,6 +403,38 @@ class TestSlopeDivergenceRepairFlow:
         assert updated.options[CONF_PI_OUTDOOR_SEED_COOL] == 0.25
 
     @pytest.mark.asyncio
+    async def test_confirm_propagates_to_running_controller(self, hass, setup_pi_integration):
+        """Repair write reaches the LIVE controller, not just entry.options (R12).
+
+        The bug: repairs call async_update_entry directly, which does not reload
+        the entry, and no update listener is registered — so the running
+        controller keeps the stale seed until an unrelated restart. Post-fix the
+        controller must reflect the new seed after the flow completes.
+        """
+        from .conftest import get_climate_entity
+
+        entry = await setup_pi_integration()
+        entity = get_climate_entity(hass, entry)
+        initial = entity._pi._outdoor_seed_heat
+        learned = round(initial + 0.20, 4)  # clearly distinct from configured
+
+        flow = SlopeDivergenceRepairFlow({
+            "entry_id": entry.entry_id,
+            "mode": "heat",
+            "learned_slope": learned,
+            "configured_slope": initial,
+        })
+        flow.hass = hass
+
+        result = await flow.async_step_confirm(user_input={})
+        assert result["type"] == "create_entry"
+        await hass.async_block_till_done()
+
+        reloaded = get_climate_entity(hass, entry)
+        assert reloaded is not None
+        assert reloaded._pi._outdoor_seed_heat == learned
+
+    @pytest.mark.asyncio
     async def test_confirm_aborts_missing_entry(self, hass):
         """Aborts if config entry doesn't exist."""
         flow = SlopeDivergenceRepairFlow({
@@ -482,6 +514,38 @@ class TestHighIntegralTuningRepairFlow:
         updated = hass.config_entries.async_get_entry(entry.entry_id)
         from custom_components.tasmota_irhvac.const import CONF_PI_KI
         assert updated.options[CONF_PI_KI] == 0.05
+
+    @pytest.mark.asyncio
+    async def test_confirm_propagates_to_running_controller(self, hass, setup_pi_integration):
+        """Ki repair write reaches the LIVE controller's config-ki, not just
+        entry.options (R12 propagation).
+
+        Asserted on `_pi_ki_config` (the construction-time read of CONF_PI_KI),
+        which changes on reload regardless of whether IMC currently consumes it
+        — so this pins propagation without conflating R11 (dead-key consumption).
+        """
+        from .conftest import get_climate_entity
+
+        entry = await setup_pi_integration()
+        entity = get_climate_entity(hass, entry)
+        initial = entity._pi._pi_ki_config
+        suggested = round(initial / 2.0, 3)
+        assert suggested != initial
+
+        flow = HighIntegralTuningRepairFlow({
+            "entry_id": entry.entry_id,
+            "current_ki": initial,
+            "suggested_ki": suggested,
+        })
+        flow.hass = hass
+
+        result = await flow.async_step_confirm(user_input={})
+        assert result["type"] == "create_entry"
+        await hass.async_block_till_done()
+
+        reloaded = get_climate_entity(hass, entry)
+        assert reloaded is not None
+        assert reloaded._pi._pi_ki_config == suggested
 
     @pytest.mark.asyncio
     async def test_confirm_aborts_missing_entry(self, hass):
