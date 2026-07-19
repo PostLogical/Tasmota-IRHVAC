@@ -74,7 +74,6 @@ class BoundaryEstimateResult:
 
     confident: bool
     estimated_breakpoint: float | None
-    breakpoint_rms: float | None  # envelope-residual RMS at best candidate
     rms_margin: float | None  # residual contrast (HP-on vs HP-off)
     slope_k_c: float | None  # mean residual in HP-on zone (≈ HP contribution)
     new_cal_min: float
@@ -83,7 +82,6 @@ class BoundaryEstimateResult:
     n_left: int  # observations left of breakpoint (HP on side)
     n_right: int  # observations right of breakpoint (HP off side)
     n_candidates: int  # candidates evaluated
-    data_asymmetric: bool = False  # not enough HP-off data for envelope fit
     posterior_mean: float | None = None
     posterior_std: float | None = None
 
@@ -215,7 +213,6 @@ class BoundaryEstimator:
         not_confident = BoundaryEstimateResult(
             confident=False,
             estimated_breakpoint=self._posterior_mean,
-            breakpoint_rms=None,
             rms_margin=None,
             slope_k_c=None,
             new_cal_min=current_cal_min,
@@ -294,7 +291,6 @@ class BoundaryEstimator:
             result = BoundaryEstimateResult(
                 confident=False,
                 estimated_breakpoint=float(best_bp),
-                breakpoint_rms=None,
                 rms_margin=float(best_score),
                 slope_k_c=float(best_kc),
                 new_cal_min=current_cal_min,
@@ -336,7 +332,6 @@ class BoundaryEstimator:
         result = BoundaryEstimateResult(
             confident=confident,
             estimated_breakpoint=self._posterior_mean,
-            breakpoint_rms=None,
             rms_margin=float(best_score),
             slope_k_c=float(best_kc),
             new_cal_min=new_min if confident else current_cal_min,

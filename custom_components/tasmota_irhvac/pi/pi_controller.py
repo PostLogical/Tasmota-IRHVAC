@@ -1731,13 +1731,12 @@ class PIController:
         else:
             _LOGGER.debug(
                 "%sBoundary estimator: not confident "
-                "(n=%d, stall=%d, μ=%.2f, σ=%.2f%s)",
+                "(n=%d, stall=%d, μ=%.2f, σ=%.2f)",
                 self._log_prefix,
                 be_result.n_observations,
                 self._boundary_estimator.stall_count,
                 be_result.posterior_mean or 0.0,
                 be_result.posterior_std or 0.0,
-                ", asymmetric" if be_result.data_asymmetric else "",
             )
         # If passive estimation has stalled, trigger active probe
         if self._boundary_estimator.should_trigger_probe:
@@ -5119,7 +5118,6 @@ class PIController:
             be_diag["last_result"] = {
                 "confident": be.last_result.confident,
                 "estimated_breakpoint": be.last_result.estimated_breakpoint,
-                "breakpoint_rms": be.last_result.breakpoint_rms,
                 "n_observations": be.last_result.n_observations,
             }
         else:

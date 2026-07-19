@@ -7611,7 +7611,6 @@ class TestPIControllerCoverageGaps:
         pi._boundary_estimator._last_result = BoundaryEstimateResult(
             confident=True,
             estimated_breakpoint=0.5,
-            breakpoint_rms=None,
             rms_margin=0.001,
             slope_k_c=0.005,
             new_cal_min=-1.5,
@@ -7629,6 +7628,43 @@ class TestPIControllerCoverageGaps:
         assert last["confident"] is True
         assert last["estimated_breakpoint"] == 0.5
         assert last["n_observations"] == 80
+
+    def test_dead_boundary_diag_fields_removed(self):
+        """X20: breakpoint_rms and data_asymmetric were superseded by the
+
+        split-model estimator (b6da399) — breakpoint_rms's fit-quality role
+        is filled by rms_margin, data_asymmetric's robustness role by the
+        split-model's per-side intercepts + min_per_side guard. Both were left
+        as always-None/False dead fields that misled the diagnostics payload.
+        Assert they no longer exist on the result nor in the payload.
+        """
+        import dataclasses
+        from custom_components.tasmota_irhvac.pi.boundary_estimator import (
+            BoundaryEstimateResult,
+        )
+        field_names = {f.name for f in dataclasses.fields(BoundaryEstimateResult)}
+        assert "breakpoint_rms" not in field_names
+        assert "data_asymmetric" not in field_names
+
+        entity = FakePIEntity(make_pi_config())
+        pi = entity._pi
+        pi._boundary_estimator._last_result = BoundaryEstimateResult(
+            confident=True,
+            estimated_breakpoint=0.5,
+            rms_margin=0.001,
+            slope_k_c=0.005,
+            new_cal_min=-1.5,
+            new_cal_max=1.5,
+            n_observations=80,
+            n_left=40,
+            n_right=40,
+            n_candidates=42,
+            posterior_mean=0.5,
+            posterior_std=0.3,
+        )
+        diag = pi.get_full_diagnostics()
+        last = diag["boundary_estimator"]["last_result"]
+        assert "breakpoint_rms" not in last
 
     def test_diagnostics_tod_role_unknown_name_falls_back(self):
         """ToD feature with non-standard name falls through to 0.0 (line 2580)."""
@@ -7841,7 +7877,7 @@ class TestPIControllerCoverageGaps:
             pi._observation_buffer_heat.add(obs)
         # Mock the boundary estimator to return a confident result
         confident_result = BoundaryEstimateResult(
-            confident=True, estimated_breakpoint=0.5, breakpoint_rms=None,
+            confident=True, estimated_breakpoint=0.5,
             rms_margin=0.001, slope_k_c=0.005,
             new_cal_min=-1.5, new_cal_max=1.5,
             n_observations=80, n_left=40, n_right=40, n_candidates=42,
@@ -7879,7 +7915,7 @@ class TestPIControllerCoverageGaps:
             )
             pi._observation_buffer_cool.add(obs)
         confident_result = BoundaryEstimateResult(
-            confident=True, estimated_breakpoint=-0.5, breakpoint_rms=None,
+            confident=True, estimated_breakpoint=-0.5,
             rms_margin=0.001, slope_k_c=-0.005,
             new_cal_min=-2.0, new_cal_max=0.5,
             n_observations=80, n_left=40, n_right=40, n_candidates=42,
