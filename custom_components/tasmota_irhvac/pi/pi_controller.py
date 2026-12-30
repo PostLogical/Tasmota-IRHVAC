@@ -97,6 +97,7 @@ from ..const import (
     DEFAULT_PATH4_SUSTAINED_MINUTES,
     DEFAULT_PATH4_SUSTAINED_OVERTEMP_C,
     HP_ESTIMATED_HYSTERESIS_C,
+    ROOM_SENSOR_STUCK_HOURS,
     UNDERSERVED_IDLE_RECOVERY_MINUTES,
     DEFAULT_PI_BATCH_WLS_ENABLED,
     DEFAULT_PI_DEADBAND,
@@ -183,6 +184,7 @@ from .snapshot import (
 )
 from .health_checks import (
     check_comfort,
+    check_room_sensor,
     check_feature_diversity,
     check_ff_confidence,
     check_integral,
@@ -642,6 +644,10 @@ class PIController:
         self._room_temp_c: float | None = None
         self._room_sensor_unavailable: bool = False
         self._room_temp_unsub: CALLBACK_TYPE | None = None
+        self._input_unsubs: list[CALLBACK_TYPE] = []
+        # When the room reading last changed value (monotonic), for the
+        # stuck-sensor health check.  None until the first reading.
+        self._room_temp_changed_mono: float | None = None
         self._pi_paused: bool = False
         self._pi_last_tick_time: float = 0.0
         self._pi_timer_unsub: CALLBACK_TYPE | None = None
@@ -1239,11 +1245,11 @@ class PIController:
 
         # Register outdoor temp sensor
         if self._inputs.outdoor_temp_sensor:
-            async_track_state_change_event(
+            self._input_unsubs.append(async_track_state_change_event(
                 self._hass,
                 self._inputs.outdoor_temp_sensor,
                 self._async_outdoor_temp_changed,
-            )
+            ))
             outdoor_state = self._hass.states.get(self._inputs.outdoor_temp_sensor)
             if outdoor_state is not None:
                 unit = outdoor_state.attributes.get("unit_of_measurement", UnitOfTemperature.CELSIUS)
@@ -1259,11 +1265,11 @@ class PIController:
         ]
         track_ids = model_entity_ids + gate_entity_ids
         if track_ids:
-            async_track_state_change_event(
+            self._input_unsubs.append(async_track_state_change_event(
                 self._hass,
                 track_ids,
                 self._async_model_input_changed,
-            )
+            ))
         # Register room temp sensor — controller-side freshness tracking,
         # independent of climate.py (which keeps a stale value during sensor
         # blips for HA UI continuity).  Mirrors the outdoor-temp pattern.
@@ -1320,6 +1326,8 @@ class PIController:
         if self._room_temp_unsub:
             self._room_temp_unsub()
             self._room_temp_unsub = None
+        while self._input_unsubs:
+            self._input_unsubs.pop()()
 
     def schedule_batch_analysis(self) -> None:
         """Schedule batch WLS analysis at 07:00 and 19:00 local time.
@@ -4708,6 +4716,13 @@ class PIController:
 
         checks: list[tuple[str, str, str] | None] = []
 
+        checks.append(check_room_sensor(
+            self._sensor_unavailable,
+            (self._monotonic() - self._room_temp_changed_mono) / 3600.0
+            if self._room_temp_changed_mono is not None else 0.0,
+            ROOM_SENSOR_STUCK_HOURS,
+        ))
+
         # Comfort check gated by the grace-period counter. `_health_comfort_skip`
         # is updated once per fire_dispatcher in `_advance_health_grace_period`;
         # this helper just reads it.
@@ -5912,9 +5927,10 @@ class PIController:
         except (TypeError, ValueError):
             return
         unit = state.attributes.get("unit_of_measurement", UnitOfTemperature.CELSIUS)
-        self._room_temp_c = TemperatureConverter.convert(
-            raw, unit, UnitOfTemperature.CELSIUS,
-        )
+        new_c = TemperatureConverter.convert(raw, unit, UnitOfTemperature.CELSIUS)
+        if new_c != self._room_temp_c or self._room_temp_changed_mono is None:
+            self._room_temp_changed_mono = self._monotonic()
+        self._room_temp_c = new_c
         self._room_sensor_unavailable = False
 
     @callback
@@ -5983,12 +5999,20 @@ class PIController:
         """Called 60s after sensor went unavailable. Returns True if send needed."""
         self._sensor_recovery_pending = False
         self._sensor_recovery_unsub = None
-        e = self._entity
         if self._read_room_temp_celsius() is not None:
             _LOGGER.info("%sPI: temp sensor recovered during grace period", self._log_prefix)
             return await self._pi_tick()
         self._sensor_unavailable = True
         _LOGGER.warning("%sPI: temp sensor confirmed unavailable, using feedforward-only fallback", self._log_prefix)
+        return self._apply_sensor_loss_fallback()
+
+    def _apply_sensor_loss_fallback(self) -> bool:
+        """Set the setpoint from feedforward alone. Returns True if send needed.
+
+        Runs on every tick while the room sensor is gone, so the setpoint
+        keeps following the outdoor temperature through a long outage.
+        """
+        e = self._entity
         if self._desired_temp is None:
             return False
         desired_c = TemperatureConverter.convert(
@@ -6252,8 +6276,10 @@ class PIController:
             return False
         raw_c = self._read_room_temp_celsius()
         if raw_c is None:
-            if self._sensor_unavailable or self._sensor_recovery_pending:
+            if self._sensor_recovery_pending:
                 return False
+            if self._sensor_unavailable:
+                return self._apply_sensor_loss_fallback()
             _LOGGER.info("%sPI: temp sensor unavailable, requesting 60s recovery check", self._log_prefix)
             self._sensor_recovery_pending = True
             self._recovery_check_needed = True

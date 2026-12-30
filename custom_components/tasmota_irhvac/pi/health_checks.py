@@ -504,6 +504,26 @@ def check_comfort(
     return None
 
 
+def check_room_sensor(
+    unavailable: bool, unchanged_hours: float, stuck_hours: float,
+) -> tuple[str, str, str] | None:
+    """Check that the room sensor is present and still moving."""
+    if unavailable:
+        return (
+            "Room temperature sensor unavailable — running on feedforward only",
+            "room_sensor_unavailable",
+            "Critical",
+        )
+    if unchanged_hours >= stuck_hours:
+        return (
+            f"Room temperature unchanged for {unchanged_hours:.0f} h — "
+            "sensor may be stuck",
+            "room_sensor_stuck",
+            "Warning",
+        )
+    return None
+
+
 def check_integral(
     ki_integral: float,
     threshold: float,
