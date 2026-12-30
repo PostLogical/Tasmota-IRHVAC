@@ -15,7 +15,7 @@ from .conftest import make_pi_config
 from .test_pi_controller import FakePIEntity
 
 MODULE = "custom_components.tasmota_irhvac.pi.pi_controller"
-STUCK_HOURS = 6.0
+STUCK_HOURS = 3.0
 
 
 def _heating_pi():

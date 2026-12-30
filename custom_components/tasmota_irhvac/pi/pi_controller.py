@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 from homeassistant.components.climate.const import HVACMode
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.restore_state import ExtraStoredData
 from homeassistant.helpers.event import (
@@ -98,7 +99,8 @@ from ..const import (
     DEFAULT_PATH4_SUSTAINED_OVERTEMP_C,
     HP_ESTIMATED_HYSTERESIS_C,
     CONF_SUPPLEMENTAL_FAILURE_ENTITY,
-    ROOM_SENSOR_STUCK_HOURS,
+    SENSOR_SILENCE_CONTROL_S,
+    SENSOR_SILENCE_LEARNING_S,
     DEFAULT_PI_BATCH_WLS_ENABLED,
     DEFAULT_PI_DEADBAND,
     DEFAULT_PI_ENABLED,
@@ -207,6 +209,7 @@ from .probe_classifier import (
 from .probe_history import ProbeHistory, ProbeOutcome
 from .regime_probe import ProbeState, RegimeProbe
 from .smith_predictor import SmithPredictor
+from .sensor_liveness import SensorLiveness
 from .supplemental_controller import SupplementalController
 from .plant_identifier import PlantIdentifier
 from .plant_model import GainUpdate
@@ -256,6 +259,17 @@ GREYBOX_MIN_INTERVAL_SECONDS: float = 7.0 * 24 * 3600.0
 # (WLS_FIT_RATE_CEILING); it happens to share the 0.02 pre-B literal but is
 # named separately so the two cannot be accidentally coupled.
 SETTLED_LIVE_RATE_CEILING: float = 0.02
+
+
+# Source name of the zone's own temperature sensor in the liveness tracker.
+_ROOM = "room"
+
+
+def _not_recorded(reason: str) -> BufferAddResult:
+    return BufferAddResult(
+        admitted=False, rejection_reason=reason, candidate_score=None,
+        evicted_timestamp=None, min_incumbent_score=None, policy_name="",
+    )
 
 
 class PIController:
@@ -652,9 +666,12 @@ class PIController:
         self._room_sensor_unavailable: bool = False
         self._room_temp_unsub: CALLBACK_TYPE | None = None
         self._input_unsubs: list[CALLBACK_TYPE] = []
-        # When the room reading last changed value (monotonic), for the
-        # stuck-sensor health check.  None until the first reading.
-        self._room_temp_changed_mono: float | None = None
+        # Proof that the room sensor, and any other room's sensor used as an
+        # input, is alive.  Observations wait in here until they are proven.
+        self._liveness = SensorLiveness(SENSOR_SILENCE_LEARNING_S)
+        # Other values of those sensors: entity_id → sources it speaks for.
+        self._liveness_channels: dict[str, set[str]] = {}
+        self._room_silent: bool = False
         self._pi_paused: bool = False
         self._pi_last_tick_time: float = 0.0
         self._pi_timer_unsub: CALLBACK_TYPE | None = None
@@ -1292,6 +1309,8 @@ class PIController:
             initial_state = self._hass.states.get(temp_sensor_eid)
             if initial_state is not None:
                 self._update_room_temp_from_state(initial_state)
+
+        self._watch_sensor_liveness(temp_sensor_eid)
 
         # Read initial model input values
         self._read_model_input_values()
@@ -3866,6 +3885,7 @@ class PIController:
             )
         for key in ([mode] if mode else ["heat", "cool"]):
             self._last_blended_obs_time.pop(key, None)
+            self._liveness.clear(key)
         # Learned lags came from the data just erased.
         for key in list(self._detected_lag_tau):
             if mode is None or key.endswith(f":{mode}"):
@@ -3889,6 +3909,7 @@ class PIController:
         before = len(self._greybox_buffer)
         self._greybox_has_been_good = False
         self._greybox_buffer.clear()
+        self._liveness.clear("greybox")
         self._last_greybox_result = None
         self._last_greybox_bridge = None
         self._last_greybox_timestamp_iso = None
@@ -4727,10 +4748,11 @@ class PIController:
         checks: list[tuple[str, str, str] | None] = []
 
         checks.append(check_room_sensor(
-            self._sensor_unavailable,
-            (self._monotonic() - self._room_temp_changed_mono) / 3600.0
-            if self._room_temp_changed_mono is not None else 0.0,
-            ROOM_SENSOR_STUCK_HOURS,
+            self._sensor_unavailable and (
+                self._room_sensor_unavailable or not self._room_reading_expired()
+            ),
+            self._liveness.silence(_ROOM, self._monotonic()) / 3600.0,
+            SENSOR_SILENCE_CONTROL_S / 3600.0,
         ))
 
         # Comfort check gated by the grace-period counter. `_health_comfort_skip`
@@ -5933,9 +5955,104 @@ class PIController:
         sensor blips for HA UI continuity; this helper is what the controller
         uses instead so it never acts on stale data.
         """
-        if self._room_sensor_unavailable:
+        if self._room_sensor_unavailable or self._room_reading_expired():
             return None
         return self._room_temp_c
+
+    def _room_reading_expired(self) -> bool:
+        """True when the sensor has been silent too long to control on."""
+        return self._liveness.silence(_ROOM, self._monotonic()) >= SENSOR_SILENCE_CONTROL_S
+
+    def _sibling_channels(self, entity_id: str) -> list[str]:
+        """Humidity and pressure entities of the same physical sensor."""
+        registry = er.async_get(self._hass)
+        entry = registry.async_get(entity_id)
+        if not isinstance(entry, er.RegistryEntry) or entry.device_id is None:
+            return []
+        return [
+            other.entity_id
+            for other in er.async_entries_for_device(registry, entry.device_id)
+            if other.platform == entry.platform
+            and (other.device_class or other.original_device_class)
+            in ("humidity", "pressure")
+        ]
+
+    def _watch_sensor_liveness(self, room_entity_id: str | None) -> None:
+        """Listen to everything that can prove the temperature sensors alive."""
+        channels: dict[str, set[str]] = {}
+        if room_entity_id:
+            humidity = getattr(self._entity, "_humidity_sensor", None)
+            for eid in [humidity, *self._sibling_channels(room_entity_id)]:
+                if eid:
+                    channels.setdefault(eid, set()).add(_ROOM)
+        for m_input in self._model_inputs:
+            source = m_input.get("entity_id")
+            if (source and m_input.get("delta_from_room")
+                    and m_input.get("input_enabled", True)):
+                for eid in [source, *self._sibling_channels(source)]:
+                    channels.setdefault(eid, set()).add(source)
+        self._liveness_channels = channels
+        if not channels:
+            return
+        self._input_unsubs.append(async_track_state_change_event(
+            self._hass, list(channels), self._async_liveness_changed,
+        ))
+        for eid in channels:
+            self._update_liveness(eid, self._hass.states.get(eid))
+
+    @callback
+    def _async_liveness_changed(self, event: Event[EventStateChangedData]) -> None:
+        """Handle a change of any value that speaks for a sensor."""
+        self._update_liveness(event.data["entity_id"], event.data.get("new_state"))
+
+    def _update_liveness(self, entity_id: str, state: State | None) -> None:
+        if state is None:
+            return
+        for source in self._liveness_channels.get(entity_id, ()):
+            if state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                if entity_id == source:
+                    self._liveness.lost(source)
+                continue
+            try:
+                value = float(state.state)
+            except (TypeError, ValueError):
+                continue
+            self._report_sensor_value(source, entity_id, value)
+
+    def _report_sensor_value(self, source: str, channel: str, value: float) -> None:
+        """Release what this value proves; resume control if it was suspended."""
+        alive = self._liveness.report(source, channel, value, self._monotonic())
+        if alive and source == _ROOM and not self._room_sensor_unavailable:
+            self._room_silent = False
+            if self._sensor_unavailable:
+                _LOGGER.info("%sPI: room sensor is reporting again", self._log_prefix)
+            self._sensor_recovery_pending = False
+            self._sensor_unavailable = False
+            self._recovery_check_needed = False
+
+    def _check_room_silence(self, now_mono: float) -> None:
+        """Stop learning from a room sensor that has been silent too long."""
+        self._liveness.expire(now_mono)
+        self._room_silent = (
+            self._liveness.silence(_ROOM, now_mono) > SENSOR_SILENCE_LEARNING_S
+        )
+        if self._room_silent:
+            # Sequential estimators cannot give back what they were fed.
+            self._plant_id.cancel_observation()
+
+    def _record_greybox(self, obs: Observation) -> BufferAddResult:
+        return self._record(obs, "greybox", lambda: self._greybox_buffer)
+
+    def _record(
+        self, obs: Observation, kind: str,
+        buffer: Callable[[], DiversityAwareBuffer | GreyboxBuffer],
+    ) -> BufferAddResult:
+        """Add an observation, or hold it until its sensors prove alive."""
+        if self._room_silent:
+            return _not_recorded("sensor_silent")
+        if self._liveness.hold(self._monotonic(), kind, lambda: buffer().add(obs)):
+            return _not_recorded("quarantined")
+        return buffer().add(obs)
 
     def _update_room_temp_from_state(self, state: State) -> None:
         """Parse a HA State into `_room_temp_c` (°C) + freshness flag.
@@ -5948,6 +6065,7 @@ class PIController:
         if state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             self._room_sensor_unavailable = True
             self._room_temp_c = None
+            self._liveness.lost(_ROOM)
             return
         try:
             raw = float(state.state)
@@ -5955,10 +6073,9 @@ class PIController:
             return
         unit = state.attributes.get("unit_of_measurement", UnitOfTemperature.CELSIUS)
         new_c = TemperatureConverter.convert(raw, unit, UnitOfTemperature.CELSIUS)
-        if new_c != self._room_temp_c or self._room_temp_changed_mono is None:
-            self._room_temp_changed_mono = self._monotonic()
         self._room_temp_c = new_c
         self._room_sensor_unavailable = False
+        self._report_sensor_value(_ROOM, "temperature", new_c)
 
     @callback
     def _async_room_temp_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -6152,6 +6269,7 @@ class PIController:
         else:
             dt_seconds = float(self._pi_tick_fallback)
         self._pi_last_tick_time = now_mono
+        self._check_room_silence(now_mono)
 
         # Sensor filter (same as active path)
         if self._sensor_filter_tau > 0 and dt_seconds > 0:
@@ -6175,10 +6293,11 @@ class PIController:
                 self._room_temp_rate = (temp1 - temp0) / elapsed_min
 
         # Plant ID: continue observations — natural cooling curves give τ
-        self._plant_id.check_observation(
-            now_mono, raw_c, 0.0,
-            hp_setpoint_c=None,
-        )
+        if not self._room_silent:
+            self._plant_id.check_observation(
+                now_mono, raw_c, 0.0,
+                hp_setpoint_c=None,
+            )
 
         # Read model inputs and update lag filters (keeps filters warm).
         # A3: also EMA-update outdoor_delta when we have outdoor + desired
@@ -6194,7 +6313,7 @@ class PIController:
 
         # Feed grey-box buffer (HP-off passive observations are critical
         # for isolating ua_c — WLS buffer does NOT get these).
-        self._greybox_buffer.add(Observation(
+        self._record_greybox(Observation(
             timestamp=now_mono,
             wall_time=time.time(),
             hp_setpoint=None,
@@ -6236,6 +6355,7 @@ class PIController:
         else:
             dt_seconds = float(self._pi_tick_fallback)
         self._pi_last_tick_time = now_mono
+        self._check_room_silence(now_mono)
 
         # Sensor filter (keeps filter warm)
         if self._sensor_filter_tau > 0 and dt_seconds > 0:
@@ -6260,7 +6380,8 @@ class PIController:
 
         # Plant ID: HP is running, pass actual setpoint for τ observation
         hp_sp = float(self._hp_setpoint) if self._hp_setpoint is not None else None
-        if self._pi_plant_id_enabled and self._inputs.outdoor_temp is not None:
+        if (self._pi_plant_id_enabled and self._inputs.outdoor_temp is not None
+                and not self._room_silent):
             self._plant_id.check_observation(
                 now_mono, raw_c, 0.0, hp_setpoint_c=hp_sp,
             )
@@ -6277,7 +6398,7 @@ class PIController:
         self._inputs.update_lag_filters(dt_seconds, outdoor_delta_raw=od_raw_clamped)
 
         # Grey-box buffer: HP is running so we get heating-mode data
-        self._greybox_buffer.add(Observation(
+        self._record_greybox(Observation(
             timestamp=now_mono,
             wall_time=time.time(),
             hp_setpoint=hp_sp,
@@ -6363,6 +6484,7 @@ class PIController:
         else:
             dt_seconds = float(self._pi_tick_fallback)
         self._pi_last_tick_time = now_mono
+        self._check_room_silence(now_mono)
         dt_factor = dt_seconds / float(self._pi_tick_fallback)
 
         # Convert desired to °C for PI math (raw_c already in °C from helper)
@@ -6516,7 +6638,8 @@ class PIController:
         # temp change to the HP, so unmeasured disturbances contaminate τ.
         if (self._pi_plant_id_enabled
                 and self._inputs.outdoor_temp is not None
-                and not self._any_model_input_unavailable()):
+                and not self._any_model_input_unavailable()
+                and not self._room_silent):
             tau_gain_update = self._plant_id.check_observation(
                 now_mono, raw_c, self._ff_offset,
                 hp_setpoint_c=float(self._hp_setpoint) if self._hp_setpoint is not None else None,
@@ -6956,9 +7079,10 @@ class PIController:
                 ))
 
         # Boundary estimator Layer 2: track room_rate after setpoint changes
-        self._boundary_estimator.tick(
-            self._room_temp_rate, current_c, is_heating,
-        )
+        if not self._room_silent:
+            self._boundary_estimator.tick(
+                self._room_temp_rate, current_c, is_heating,
+            )
 
         # ── Over-temperature regime gate (physical-state anti-windup) ──
         # Mode-change reset is handled at the tick entry point so it fires
@@ -7633,18 +7757,17 @@ class PIController:
                 # currently 0.10 post-B); #159 moves that one constant.
                 upstream_rej = "non_equilibrium"
             else:
-                active_buffer = self._observation_buffer_heat if is_heating else self._observation_buffer_cool
-                wls_result = active_buffer.add(obs)
+                wls_result = self._record(
+                    obs, "heat" if is_heating else "cool",
+                    lambda: self._observation_buffer_heat if is_heating
+                    else self._observation_buffer_cool,
+                )
             # Grey-box buffer gets ALL observations (including HP-off) when
             # data is complete — greybox learns from room_rate + outdoor temp
             # independently of FF.
             gb_result = (
-                self._greybox_buffer.add(obs) if self._learning_block is None
-                else BufferAddResult(
-                    admitted=False, rejection_reason=self._learning_block,
-                    candidate_score=None, evicted_timestamp=None,
-                    min_incumbent_score=None, policy_name="",
-                )
+                self._record_greybox(obs) if self._learning_block is None
+                else _not_recorded(self._learning_block)
             )
             # Capture per-tick observation context for the typed tick output.
             # `admitted` reflects ACTUAL buffer admission, not "add() was
@@ -7684,7 +7807,7 @@ class PIController:
         # Now reads ``self._hp_setpoint`` AFTER the tick's decision, so
         # the residual is "current action minus current prediction"
         # rather than the prior 1-tick-lagged version.
-        if x is not None and not obs_clamped:
+        if x is not None and not obs_clamped and not self._room_silent:
             cusum_residual = (float(self._hp_setpoint) - desired_c) - rls.predict(x)
             self._update_cusum(
                 cusum_residual, now_mono, is_heating, is_cooling,
@@ -7743,7 +7866,9 @@ class PIController:
                 # Start τ observation on significant setpoint changes
                 if (self._pi_plant_id_enabled
                         and self._inputs.outdoor_temp is not None
-                        and not self._any_model_input_unavailable()):
+                        and not self._any_model_input_unavailable()
+                        and not self._room_silent
+                        and self._learning_block is None):
                     self._plant_id.start_observation(now_mono, current_c, desired_c, float(change), self._ff_offset)
             return True
 

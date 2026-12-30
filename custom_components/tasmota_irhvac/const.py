@@ -324,10 +324,14 @@ HP_ESTIMATED_HYSTERESIS_C = 0.3
 DEFAULT_PATH4_SUSTAINED_OVERTEMP_C = 1.5
 DEFAULT_PATH4_SUSTAINED_MINUTES = 30.0
 
-# A room reading unchanged this long is reported as a stuck sensor.  Across
-# four zones, 2026-05..12, a working sensor never sat still longer than about
-# 4 h; the real failures ran 7 h to 6.6 days.
-ROOM_SENSOR_STUCK_HOURS = 6.0
+# How long a temperature sensor may go without any of its values changing.
+# The production sensors check in at least hourly even in a steady room; a
+# dead one repeats its last value for 25 h and then goes unavailable.  Over
+# 22,000 sensor-hours (2026-03..12) no live sensor was silent for 3 h.
+# Past the first limit nothing is learned from the stretch; past the second
+# the room reading is not used for control either.
+SENSOR_SILENCE_LEARNING_S = 90 * 60.0
+SENSOR_SILENCE_CONTROL_S = 3 * 3600.0
 
 DEFAULT_PI_OUTDOOR_SEED_HEAT = 0.25
 DEFAULT_PI_OUTDOOR_SEED_COOL = 0.25

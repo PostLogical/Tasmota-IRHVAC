@@ -516,10 +516,10 @@ def check_room_sensor(
         )
     if unchanged_hours >= stuck_hours:
         return (
-            f"Room temperature unchanged for {unchanged_hours:.0f} h — "
-            "sensor may be stuck",
+            f"Room sensor silent for {unchanged_hours:.0f} h (dead battery?) — "
+            "running on feedforward only",
             "room_sensor_stuck",
-            "Warning",
+            "Critical",
         )
     return None
 
