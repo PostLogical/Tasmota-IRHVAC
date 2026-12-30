@@ -59,7 +59,6 @@ class TestPlantIdentifier:
         gains = pi.compute_gains()
         # λ = L/3 = 5, Kp = 60/(1*(5+15)) = 3.0
         assert gains.kp == pytest.approx(3.0)
-        assert gains.ki == pytest.approx(0.15)
         assert gains.tau_fast == 20.0
         assert gains.tau_slow == 60.0
         assert gains.lag == 15.0
@@ -379,12 +378,11 @@ class TestGreyboxTauProvider:
         assert pi.plant.tau_slow.source == "seed"
 
     def test_gains_updated(self):
-        """Gain update should produce new Kp/Ki from IMC."""
+        """Gain update should produce new Kp from IMC."""
         pi = self._make(tau=60.0, lag=15.0, imc_lambda=5.0)
         gains = pi.update_from_greybox(tau_eff=100.0, ua_c_cv=0.1)
         assert gains is not None
         assert gains.kp > 0
-        assert gains.ki > 0
 
     def test_disabled_returns_none(self):
         """Disabled plant ID → no update."""

@@ -70,7 +70,7 @@
       "batch_wls_enabled": true,
       "deadband": 0.5,
       "ff_enabled": true,
-      "ki": 0.15,
+      "ki": 0.2,
       "kp": 3.0,
       "model_inputs": [],
       "outdoor_temp_sensor": "sensor.outdoor_temp",

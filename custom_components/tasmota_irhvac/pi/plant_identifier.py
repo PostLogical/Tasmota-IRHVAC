@@ -213,10 +213,10 @@ class PlantIdentifier:
             gains = self.compute_gains()
             _LOGGER.info(
                 "Plant updated: τ_fast=%.1f (n=%d), τ_slow=%.1f (n=%d). "
-                "Kp=%.3f Ki=%.4f",
+                "Kp=%.3f",
                 self._plant.tau_fast.value, self._plant.tau_fast.observations,
                 self._plant.tau_slow.value, self._plant.tau_slow.observations,
-                gains.kp, gains.ki,
+                gains.kp,
             )
             return gains
 
@@ -354,8 +354,8 @@ class PlantIdentifier:
 
         gains = self.compute_gains()
         _LOGGER.info(
-            "Grey-box plant update applied (slow=%s, fast=%s) → Kp=%.3f Ki=%.4f",
-            slow_updated, fast_updated, gains.kp, gains.ki,
+            "Grey-box plant update applied (slow=%s, fast=%s) → Kp=%.3f",
+            slow_updated, fast_updated, gains.kp,
         )
         return gains
 
@@ -514,15 +514,15 @@ class PlantIdentifier:
     # ── Gain computation ─────────────────────────────────────────────
 
     def compute_gains(self) -> GainUpdate:
-        """Derive Kp and Ki from plant estimate via modified IMC tuning rule.
+        """Derive Kp from the plant estimate via modified IMC tuning rule.
 
         IMC for FOPDT: Kp = τ / (K_eff * (λ + L))
         Uses τ_slow for Kp scheduling (dominant dynamics determine loop bandwidth).
         Uses τ_fast for Smith predictor (fast air response for transport delay model).
 
-        Integral time Ti = τ_slow/3 (Skogestad SIMC modification for HVAC:
-        faster integral action for disturbance rejection).
-        Ki = Kp / Ti = 3 * Kp / τ_slow
+        Ki is not derived.  With K_eff and L unmeasured the formula reduces
+        to a constant, and it is per minute where the controller's Ki is per
+        15 minutes.  The configured Ki is used instead.
 
         λ defaults to L/3 (bench-validated: 17% ITAE reduction, 0 regressions).
 
@@ -541,11 +541,9 @@ class PlantIdentifier:
 
         # Kp uses tau_slow (dominant dynamics — wall/mass time constant).
         kp = tau_slow / (k_eff * (lam + lag))
-        ti = tau_slow / 3.0
-        ki = kp / ti
 
         return GainUpdate(
-            kp=kp, ki=ki, tau_fast=tau_fast, tau_slow=tau_slow, lag=lag,
+            kp=kp, tau_fast=tau_fast, tau_slow=tau_slow, lag=lag,
             imc_lambda=lam,
         )
 

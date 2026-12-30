@@ -419,7 +419,7 @@ class PIController:
 
         # Plant identification + IMC gain scheduling.
         # CONF_PI_TAU_ESTIMATE is deprecated — kept only as an enable flag
-        # (>0 = IMC on, 0 = manual Kp/Ki).  The numeric value is no longer
+        # (>0 = IMC sets Kp, 0 = manual Kp).  The numeric value is no longer
         # used as a τ seed; conservative internal defaults are used instead.
         imc_enabled = config.get(
             CONF_PI_TAU_ESTIMATE, DEFAULT_PI_TAU_ESTIMATE
@@ -577,16 +577,14 @@ class PIController:
         # residual room_rate vs delta.  Always on — works in observe-only.
         self._boundary_estimator = BoundaryEstimator()
 
-        # Derive effective Kp/Ki: IMC formula or manual config
+        # Kp comes from the IMC formula when enabled; Ki is always configured.
         self._pi_kp: float = 0.0
-        self._pi_ki: float = 0.0
+        self._pi_ki: float = self._pi_ki_config
         if self._plant_id.enabled:
             gains = self._plant_id.compute_gains()
             self._pi_kp = gains.kp
-            self._pi_ki = gains.ki
         else:
             self._pi_kp = self._pi_kp_config
-            self._pi_ki = self._pi_ki_config
 
         # Control parameters are stored in °C always — read directly, no conversion
         self._pi_deadband: float = config.get(CONF_PI_DEADBAND, DEFAULT_PI_DEADBAND)
@@ -1682,7 +1680,6 @@ class PIController:
                 )
                 if gain_update is not None:
                     self._pi_kp = gain_update.kp
-                    self._pi_ki = gain_update.ki
                     self._imc_lambda = gain_update.imc_lambda
 
         # Emit the GREYBOX_BATCH event for post-hoc chain analysis when a
@@ -2665,19 +2662,7 @@ class PIController:
                     "tau_observations": data.tau_observations,
                 }
             if restore_data:
-                old_ki = self._pi_ki
-                gains = self._plant_id.restore(restore_data)
-                self._apply_gain_update(gains)
-                # Re-scale integral for the restored ki (overrides the earlier
-                # scaling which used the seed-derived ki, not the restored ki)
-                if old_ki != self._pi_ki:
-                    rescale = old_ki / self._pi_ki
-                    self._pi_integral *= rescale
-                    _LOGGER.debug(
-                        "PI: re-scaled integral for restored plant "
-                        "(ki %.4f → %.4f, scale %.2f)",
-                        old_ki, self._pi_ki, rescale,
-                    )
+                self._apply_gain_update(self._plant_id.restore(restore_data))
 
     def _build_restore_map(
         self, saved_names: list[str] | None
@@ -5637,19 +5622,14 @@ class PIController:
         """Abort active plant test, cancel observations, reset estimate to seeds.
 
         Recomputes IMC gains from the seed-restored plant estimate so that
-        `_pi_kp`/`_pi_ki` track the reset rather than retaining values
-        derived from the pre-reset τ.  Rescales the integral when ki
-        changes to preserve the integral term's output contribution
-        (mirrors the persistence-restore path).
+        `_pi_kp` tracks the reset rather than retaining a value derived
+        from the pre-reset τ.
         """
         was_testing = self._plant_id.plant_test_active
         self._plant_id.reset()
         if was_testing:
             self._pi_paused = False
-        old_ki = self._pi_ki
         self._recompute_imc_gains()
-        if old_ki != self._pi_ki:
-            self._pi_integral *= old_ki / self._pi_ki
 
     async def async_learning_reset(
         self, targets: list[str], mode: str | None = None
@@ -5931,7 +5911,6 @@ class PIController:
     def _apply_gain_update(self, gains: GainUpdate) -> None:
         """Apply a GainUpdate from PlantIdentifier to PI state and Smith predictor."""
         self._pi_kp = gains.kp
-        self._pi_ki = gains.ki
         if self._smith is not None:
             self._smith.update_params(tau=gains.tau_fast, lag=gains.lag)
 

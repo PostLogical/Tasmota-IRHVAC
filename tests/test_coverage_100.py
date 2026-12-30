@@ -750,7 +750,6 @@ class TestPIControllerCoverageGaps:
         mock_cmd = PlantTestCommand(setpoint_c=22, phase="complete")
         mock_gains = MagicMock()
         mock_gains.kp = 1.0
-        mock_gains.ki = 0.01
         mock_gains.imc_lambda = 60.0
         mock_gains.tau_fast = 30.0
         mock_gains.lag = 0.0
@@ -2274,7 +2273,7 @@ class TestRemainingPIControllerGaps:
 
         # Mock plant_id to return a gain update
         from custom_components.tasmota_irhvac.pi.plant_identifier import GainUpdate
-        mock_gain = GainUpdate(kp=1.5, ki=0.02, tau_fast=20.0, tau_slow=60.0, lag=0.0, imc_lambda=40.0)
+        mock_gain = GainUpdate(kp=1.5, tau_fast=20.0, tau_slow=60.0, lag=0.0, imc_lambda=40.0)
         pi._plant_id.update_from_greybox = MagicMock(return_value=mock_gain)
 
         mock_result = BatchResult(
@@ -2287,7 +2286,7 @@ class TestRemainingPIControllerGaps:
         mock_wls.return_value = mock_result
         pi._run_batch_analysis()
         assert pi._pi_kp == 1.5  # line 830
-        assert pi._pi_ki == 0.02  # line 831
+        assert pi._pi_ki == pi._pi_ki_config
 
     @patch("custom_components.tasmota_irhvac.pi.pi_controller.weighted_least_squares")
     def test_batch_captures_std_err_including_non_finite(self, mock_wls):

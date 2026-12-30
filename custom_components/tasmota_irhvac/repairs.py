@@ -200,10 +200,6 @@ class HighIntegralTuningRepairFlow(RepairsFlow):
             new_options = {**entry.options, CONF_PI_KI: round(self._suggested_ki, 3)}
             self.hass.config_entries.async_update_entry(entry, options=new_options)
             # write-then-reload (see module docstring): reach the live controller.
-            # NOTE: under default (IMC) config, CONF_PI_KI is not consumed by the
-            # controller (see R11) — reload propagates the write but the effective
-            # gain is unchanged until R11 is resolved. It IS consumed on legacy
-            # manual-gain installs (pi_tau_estimate == 0), where reload applies it.
             self.hass.config_entries.async_schedule_reload(self._entry_id)
 
             _LOGGER.info(

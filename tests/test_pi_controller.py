@@ -3831,8 +3831,6 @@ class TestIMCGainScheduling:
         # Kp = 60 / (1.0 * (5 + 15)) = 3.0
         expected_kp = DEFAULT_TAU_SLOW_SEED / (5 + 15)
         assert abs(pi._pi_kp - expected_kp) < 0.01
-        # Ki = 3 * Kp / τ = 3 / (λ + L) = 0.15 (independent of τ_slow)
-        assert abs(pi._pi_ki - 3.0 / (5 + 15)) < 0.001
 
     def test_imc_custom_lambda(self):
         """Custom λ overrides the default τ/2."""
@@ -3847,7 +3845,6 @@ class TestIMCGainScheduling:
         # Kp = τ_slow_seed / (1 * (30 + 15))
         expected_kp = DEFAULT_TAU_SLOW_SEED / (30 + 15)
         assert abs(pi._pi_kp - expected_kp) < 0.01
-        assert abs(pi._pi_ki - 3.0 * expected_kp / DEFAULT_TAU_SLOW_SEED) < 0.001
 
     def test_imc_zero_disables(self):
         """pi_tau_estimate=0 keeps the legacy "use manual Kp/Ki" path."""
@@ -3859,18 +3856,30 @@ class TestIMCGainScheduling:
         assert pi._pi_kp == 1.5
         assert pi._pi_ki == 0.70
 
-    def test_manual_kp_ki_ignored_when_imc_enabled(self):
-        """When IMC is enabled, config Kp/Ki are overridden."""
-        config = make_pi_config({
-            "pi_tau_estimate": 120.0,
-            "pi_kp": 99.0,
-            "pi_ki": 99.0,
-        })
-        entity = FakePIEntity(config)
-        pi = entity._pi
+    def test_ki_is_always_the_configured_one(self):
+        """Automatic tuning sets Kp only.
+
+        It used to replace Ki too, with 3 / (λ + lag) per minute applied per
+        15 minutes: 0.15 in every room, whatever the options said.
+        """
+        pi = FakePIEntity(make_pi_config({
+            "pi_tau_estimate": 120.0, "pi_kp": 99.0, "pi_ki": 0.42}))._pi
+        assert pi._plant_id.enabled
         assert pi._pi_kp != 99.0
-        assert pi._pi_ki != 99.0
-        assert pi._pi_kp_config == 99.0  # Config values preserved
+        assert pi._pi_ki == 0.42
+        pi._recompute_imc_gains()
+        pi._reset_plant_id()
+        assert pi._pi_ki == 0.42
+
+    def test_upgrade_to_the_configured_ki_keeps_the_correction(self):
+        """A save made at the old 0.15 must not multiply its correction."""
+        pi = FakePIEntity(make_pi_config({
+            "pi_tau_estimate": 60.0, "pi_ki": 0.70}))._pi
+        pi.restore_extra_stored_data(PIExtraStoredData(
+            pi_integral=7.0, desired_temp=22.0, hp_setpoint=22.0, ki_at_save=0.15,
+            tau_estimate=60.0))
+        assert pi._pi_ki == 0.70
+        assert pi._pi_ki * pi._pi_integral == pytest.approx(0.15 * 7.0)
 
     def test_recompute_uses_tau_slow_for_kp(self):
         """Kp derives from tau_slow seed, not tau_fast (observed)."""
@@ -3964,64 +3973,6 @@ class TestIMCPersistence:
         pi.restore_extra_stored_data(data)
         assert pi._plant_id.tau == DEFAULT_TAU_FAST_SEED  # Kept seed
         assert pi._pi_kp == kp_seed
-
-    def test_integral_unchanged_when_ki_invariant(self):
-        """With default λ=L/3, Ki is invariant to τ — no rescaling needed.
-
-        Ki = 3·Kp/τ = 3·τ/((L/3+L)·τ) = 9/(4L), independent of τ.
-        This means τ learning doesn't disrupt the integral, which is
-        a desirable property of the L/3 default.
-        """
-        config = make_pi_config({"pi_tau_estimate": 120.0, "pi_response_lag": 15.0})
-        entity = FakePIEntity(config)
-        pi = entity._pi
-        ki_seed = pi._pi_ki
-
-        data = PIExtraStoredData(
-            pi_integral=5.0,
-            desired_temp=22.0,
-            hp_setpoint=22.0,
-            tau_estimate=60.0,
-            ki_at_save=ki_seed,
-        )
-        pi.restore_extra_stored_data(data)
-        # Ki is the same for τ=120 and τ=60 when λ=L/3, so no rescaling
-        assert pi._pi_ki == pytest.approx(ki_seed, abs=0.001)
-        assert pi._pi_integral == 5.0  # Unchanged
-
-    def test_integral_rescaled_with_custom_lambda(self):
-        """With custom λ, Ki varies with τ, so integral IS rescaled on restore."""
-        config = make_pi_config({
-            "pi_tau_estimate": 120.0, "pi_response_lag": 15.0,
-            "pi_imc_lambda": 30.0,
-        })
-        entity = FakePIEntity(config)
-        pi = entity._pi
-        ki_seed = pi._pi_ki  # Ki = 3 * (120/45) / 120 = 0.0667
-
-        data = PIExtraStoredData(
-            pi_integral=5.0,
-            desired_temp=22.0,
-            hp_setpoint=22.0,
-            tau_estimate=60.0,
-            ki_at_save=ki_seed,
-        )
-        pi.restore_extra_stored_data(data)
-        # τ=60 with λ=30: Ki = 3*(60/45)/60 = 0.0667 — same! λ=30 also gives same Ki
-        # Use λ that DOES change Ki: set tau_estimate directly and recompute
-        # Actually with fixed λ=30: Ki = 3*τ/(τ*(30+15)) = 3/45 = 0.0667 for all τ.
-        # Need τ-dependent λ to get Ki variation. Use a τ seed where default λ differs.
-        # This test validates the rescaling mechanism works when Ki does change.
-        pi._plant_id.restore({"tau_estimate": 60.0, "tau_observations": 1})
-        pi._plant_id._imc_lambda_config = 0.0  # Switch to auto λ=L/3
-        pi._recompute_imc_gains()
-        old_ki = pi._pi_ki
-        pi._pi_integral = 5.0
-        # Manually trigger a Ki change by using a different formula
-        pi._plant_id._imc_lambda_config = 10.0  # λ=10: Ki = 3*(60/25)/60 = 0.12
-        pi._recompute_imc_gains()
-        # Ki changed, so rescaling code in restore would fire
-        assert pi._pi_ki != pytest.approx(old_ki, abs=0.01)
 
     def test_from_dict_preserves_tau(self):
         """PIExtraStoredData.from_dict handles tau_estimate field."""
@@ -7838,7 +7789,7 @@ class TestPIControllerCoverageGaps:
         # Plant ID must be enabled for the gate at line 4306
         pi._pi_plant_id_enabled = True
         fake_update = GainUpdate(
-            kp=2.0, ki=0.05,
+            kp=2.0,
             tau_fast=60.0, tau_slow=120.0,
             lag=15.0, imc_lambda=30.0,
         )

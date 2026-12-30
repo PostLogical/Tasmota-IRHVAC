@@ -127,11 +127,11 @@ class GainUpdate:
     """Result of a gain recomputation.
 
     Produced by the orchestrator, consumed by the PI controller.
-    tau_fast → Smith predictor, tau_slow → Kp scheduling.
+    tau_fast → Smith predictor, tau_slow → Kp scheduling.  Ki is not part of
+    it: the configured value is always used.
     """
 
     kp: float
-    ki: float
     tau_fast: float
     tau_slow: float
     lag: float

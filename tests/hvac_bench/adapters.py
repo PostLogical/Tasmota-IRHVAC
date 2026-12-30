@@ -108,7 +108,6 @@ class TasmotaPIAdapter:
         if plant_id.enabled:
             gains = plant_id.compute_gains()
             self._pi._pi_kp = gains.kp
-            self._pi._pi_ki = gains.ki
             if self._pi._smith is not None:
                 self._pi._smith.update_params(tau=gains.tau_fast, lag=gains.lag)
 
