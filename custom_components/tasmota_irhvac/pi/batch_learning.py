@@ -2619,8 +2619,9 @@ def weighted_least_squares(
 
     When ``detect_lag`` is True, auto-detects optimal EMA tau per model
     input by minimizing base-regression residuals.  Detected tau values
-    are stored in ``BatchResult.detected_tau`` and used to pre-filter
-    inputs for the main regression.
+    are reported in ``BatchResult.detected_tau``; the main regression
+    pre-filters each model input at its ``lag_tau`` (the lag in use), or at
+    the detected tau when the input has no such key.
 
     ``freeze_tau`` (opt-in test/replay seam; defaults None → no effect):
     when a dict is supplied AND ``detect_lag`` is True, the per-regressor
@@ -3036,21 +3037,15 @@ def weighted_least_squares(
                         tau_result.r2_improvement, tau_result.beta_at_tau,
                         tau_result.bic_gain, tau_result.bic_threshold,
                     )
-                # τ to use for filtering this batch's regression.
-                # On BIC acceptance: optimizer's τ_opt.
-                # On rejection (lag couldn't be identified from this batch):
-                # use the configured / previously-confirmed m_input["lag_tau"]
-                # as a physically-valid running τ.  Falling back to lag=0
-                # silently runs a misspecified model for features with
-                # thermal-mass lag (solar gain) — the regression result is
-                # biased even when statistically identifiable (low VIF /
-                # finite std_err), so existing identifiability gates can't
-                # protect the update.  τ has an obvious running prior
-                # (configured value + pi_controller's confirmed-detection
-                # smoothing, bounded by _TAU_SEARCH_MAX_BY_ROLE rail);
-                # β does not — so we keep the model correctly specified
-                # rather than relying on a β prior we don't have.
-                if tau_result.accepted:
+                # Fit at the lag live control applies, not at this batch's
+                # candidate.  A coefficient belongs to the lag it was fitted
+                # at: the candidate is not applied until later batches
+                # confirm it, and a -4.7 fitted at 7 h but applied at 10 min
+                # overheats the room.  Once confirmed it becomes lag_tau and
+                # the next fit uses it.  Without a ``lag_tau`` key there is
+                # no live filter to agree with (offline analysis), so the
+                # candidate is used.
+                if tau_result.accepted and "lag_tau" not in m_input:
                     filter_tau = tau_result.tau
                 else:
                     filter_tau = float(m_input.get("lag_tau", 0.0))
@@ -3240,10 +3235,13 @@ def weighted_least_squares(
         # the rail is a common 11h ceiling, so any role can trip it.  Gated on
         # `accepted`: a bic_failed rail-hit falls back to the configured
         # lag_tau (the railed EMA is never applied), so it is not this case.
+        # An input with a lag in use is fitted at that lag, so the railed
+        # value never enters the regression and there is nothing to hold out.
         # Completes #100 (`boundary_hit` introduced by 4fb20b7, accept-at-rail
         # by d986505) by acting on the flag.
         diag = detected_tau_diagnostics.get(m_input.get("name", entity_id))
-        if diag is not None and diag.accepted and diag.boundary_hit:
+        lag_in_use = float(m_input.get("lag_tau", 0.0)) > 0
+        if diag is not None and diag.accepted and diag.boundary_hit and not lag_in_use:
             held.add(coeff_idx)
             _LOGGER.info(
                 "Lag-tau for %s railed at %.0fs (boundary_hit, "

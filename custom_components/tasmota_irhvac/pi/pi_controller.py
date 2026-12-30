@@ -41,7 +41,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 import math
 
-from .batch_learning import WLS_FIT_RATE_CEILING, BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, is_fit_eligible, is_railed_tau, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
+from .batch_learning import WLS_FIT_RATE_CEILING, BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, LagTauDiagnostic, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, is_fit_eligible, is_railed_tau, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
 from .greybox_buffer import GreyboxBuffer
 from .greybox_observer import (
     GreyboxBridgeResult,
@@ -721,6 +721,9 @@ class PIController:
             })
         # Configured lags, kept because confirmed detections overwrite
         # ``m_input["lag_tau"]`` in place; a reset needs the originals back.
+        # Batch learning fits each input at this lag, so the key must exist.
+        for m in self._model_inputs:
+            m.setdefault("lag_tau", 0.0)
         self._configured_lag_taus: list[float] = [
             float(m.get("lag_tau", 0) or 0) for m in self._model_inputs
         ]
@@ -2029,6 +2032,7 @@ class PIController:
         _TAU_SMOOTH_ALPHA = 0.3
         _TAU_CONFIRM_COUNT = 2  # detections needed before applying
         mode_tag = "heat" if is_heating else "cool"
+        self._retire_rejected_lag_taus(result.detected_tau_diagnostics, mode_tag)
         if result.detected_tau:
             # WLS family-B restructuring A2: outdoor_delta participates in
             # the smoothed-τ tracking even though it's not a configured
@@ -5513,6 +5517,36 @@ class PIController:
                 )
                 del self._detected_lag_tau[key]
                 self._detected_lag_tau_count.pop(key, None)
+
+    def _retire_rejected_lag_taus(
+        self, diagnostics: dict[str, LagTauDiagnostic], mode_tag: str,
+    ) -> None:
+        """Count a rejected lag search against the lag learned earlier.
+
+        Consecutive batches share most of their data, so two agreeing
+        detections can both be wrong.  Later batches have to be able to take
+        a lag back, within about two days however old it is.  A search that
+        ends at its ceiling is not a rejection: it carries no information.
+        """
+        max_credit = 4
+        changed = False
+        for name, diag in diagnostics.items():
+            key = f"{name}:{mode_tag}"
+            count = self._detected_lag_tau_count.get(key, 0)
+            if count == 0 or diag.accepted or diag.boundary_hit:
+                continue
+            count = min(count, max_credit) - 1
+            self._detected_lag_tau_count[key] = count
+            changed = True
+            if count == 0:
+                del self._detected_lag_tau_count[key]
+                self._detected_lag_tau.pop(key, None)
+            _LOGGER.info(
+                "%sLearned lag not found this time: %s, %d detections left",
+                self._log_prefix, key, count,
+            )
+        if changed:
+            self._apply_confirmed_lag_taus()
 
     def _best_confirmed_lag_tau(self, name: str) -> tuple[float, str] | None:
         """Most-confirmed (tau, mode) for a feature; needs 2+ detections."""
