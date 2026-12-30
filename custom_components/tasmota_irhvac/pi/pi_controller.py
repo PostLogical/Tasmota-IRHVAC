@@ -53,7 +53,7 @@ from .greybox_observer import (
     log_greybox_result,
     promote_posterior,
 )
-from .health_checks import AnomalyEvent, CUSUM_COOLDOWN_SEC, CUSUM_H_HAWKINS, CUSUM_K_HAWKINS, CUSUM_WARMUP_N, CUSUM_WINDOW_S, LatchArmedEvent, LatchArmingTrigger, MIN_EVENT_DURATION_SEC, SelfStartingCusumState, obs_raw_reading, repair_qualifies, update_self_starting_cusum
+from .health_checks import AnomalyEvent, CUSUM_COOLDOWN_SEC, CUSUM_H_HAWKINS, CUSUM_K_HAWKINS, CUSUM_WARMUP_N, CUSUM_WINDOW_S, LatchArmedEvent, LatchArmingTrigger, MIN_EVENT_DURATION_SEC, SelfStartingCusumState, obs_input_reading, repair_qualifies, update_self_starting_cusum
 
 from ..const import (
     ATTR_DESIRED_TEMP,
@@ -1311,13 +1311,12 @@ class PIController:
 
         self._watch_sensor_liveness(temp_sensor_eid)
 
-        # Read initial model input values
-        self._read_model_input_values()
 
         # Compute initial feedforward offset (requires outdoor temp and desired temp)
         # outdoor_delta references desired temp, not room temp, to keep FF
         # exogenous — prevents positive feedback during transients (Åström §5).
         desired_c = self.desired_temp_celsius
+        self._read_model_input_values(desired_c)
         if (self._pi_ff_enabled
                 and self._inputs.outdoor_temp is not None and desired_c is not None):
             is_heating = e._attr_hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL, None)
@@ -5299,14 +5298,10 @@ class PIController:
         for j in range(mi_start, n_features):
             input_idx = j - mi_start
             name = coeff_names[j] if j < len(coeff_names) else f"feature_{j}"
-            entity_id = (
-                self._model_inputs[input_idx].get("entity_id", "")
-                if input_idx < len(self._model_inputs) else ""
-            )
             feature_active[name] = sum(
                 1 for o in obs
-                if abs(obs_raw_reading(o, entity_id)) > 1e-6
-            ) if entity_id else 0
+                if abs(obs_input_reading(o, self._model_inputs[input_idx])) > 1e-6
+            ) if input_idx < len(self._model_inputs) else 0
 
         # Multicollinearity gate: only compute when buffer has enough data
         # to avoid rank-deficient noise from the regularizer.
@@ -5923,9 +5918,9 @@ class PIController:
                     states[eid] = (state.state, True, unit)
         return states
 
-    def _read_model_input_values(self, room_temp_c: float | None = None) -> None:
+    def _read_model_input_values(self, reference_c: float | None) -> None:
         """Resolve HA entity states and update model input manager."""
-        self._inputs.read_values(self._resolve_model_input_states(), room_temp_c)
+        self._inputs.read_values(self._resolve_model_input_states(), reference_c)
 
     def _any_model_input_unavailable(self) -> bool:
         """Check if any model input entity is currently unavailable in HA."""
@@ -6187,7 +6182,7 @@ class PIController:
         # outdoor_delta references desired temp (exogenous, no PV coupling)
         if self._pi_ff_enabled and self._inputs.outdoor_temp is not None:
             outdoor_delta = self._inputs.outdoor_temp - desired_c
-            self._read_model_input_values()
+            self._read_model_input_values(desired_c)
             x = self._inputs.build_feature_vector(outdoor_delta, wall_time=time.time())
             rls = self._rls_heat if is_heating else self._rls_cool
             self._ff_offset = rls.predict(x)
@@ -6294,8 +6289,8 @@ class PIController:
         # Read model inputs and update lag filters (keeps filters warm).
         # A3: also EMA-update outdoor_delta when we have outdoor + desired
         # so the online OD filter stays warm across observe-only ticks.
-        self._read_model_input_values(current_c)
         desired_c_warmup = self.desired_temp_celsius
+        self._read_model_input_values(desired_c_warmup)
         od_raw_warmup = (
             self._inputs.outdoor_temp - desired_c_warmup
             if self._inputs.outdoor_temp is not None and desired_c_warmup is not None
@@ -6380,8 +6375,8 @@ class PIController:
 
         # Read model inputs and update lag filters
         # A3: also EMA-update outdoor_delta when outdoor + desired available.
-        self._read_model_input_values(current_c)
         desired_c_clamped = self.desired_temp_celsius
+        self._read_model_input_values(desired_c_clamped)
         od_raw_clamped = (
             self._inputs.outdoor_temp - desired_c_clamped
             if self._inputs.outdoor_temp is not None and desired_c_clamped is not None
@@ -6685,7 +6680,7 @@ class PIController:
         # so the online OD filter advances every tick.  Computed here so
         # the build_feature_vector call further down sees the freshest
         # filtered OD.
-        self._read_model_input_values(current_c)
+        self._read_model_input_values(desired_c)
         od_raw_tick = (
             self._inputs.outdoor_temp - desired_c
             if self._inputs.outdoor_temp is not None and desired_c is not None

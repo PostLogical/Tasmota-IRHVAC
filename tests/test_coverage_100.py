@@ -2459,12 +2459,12 @@ class TestRemainingSmallGaps:
         assert isinstance(attrs["gate_details"], str)
 
 
-    # ── health_checks.py line 181: obs_raw_reading with no raw_readings ──
-    def test_obs_raw_reading_no_attr(self):
-        """obs_raw_reading returns 0.0 for obs without raw_readings (line 181)."""
-        from custom_components.tasmota_irhvac.pi.health_checks import obs_raw_reading
+    # ── health_checks.py line 181: obs_input_reading with no raw_readings ──
+    def test_obs_input_reading_no_attr(self):
+        """obs_input_reading returns 0.0 for obs without raw_readings (line 181)."""
+        from custom_components.tasmota_irhvac.pi.health_checks import obs_input_reading
         obj = MagicMock(spec=[])  # no raw_readings attribute
-        assert obs_raw_reading(obj, "sensor.test") == 0.0
+        assert obs_input_reading(obj, {"entity_id": "sensor.test"}) == 0.0
 
     # ── health_checks.py build_coefficient_summary: uncertain flag ──
     def test_coefficient_summary_flags_uncertain_by_std_err(self):

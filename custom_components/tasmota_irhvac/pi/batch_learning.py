@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 try:
@@ -32,7 +32,7 @@ except ImportError:
     _SCIPY_AVAILABLE = False
 
 from .buffer_policies import BufferPolicy, LeveragePolicy, SlevPolicy
-from .model_input_manager import tod_features
+from .model_input_manager import input_reading, tod_features
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -569,17 +569,14 @@ def build_feature_vector_from_raw(
     for m_input in model_inputs:
         entity_id = m_input.get("entity_id", "")
         name = m_input.get("name", entity_id)
-        if not entity_id or entity_id not in obs.raw_readings:
+        value = input_reading(obs.raw_readings, m_input, obs.current_c)
+        if value is None:
             return None  # incomplete — skip this observation for this feature set
-        # Use filtered override if available, else raw reading
+        # A filtered override replaces the raw reading (pre-delta).
         if filtered_overrides and entity_id in filtered_overrides:
             value = filtered_overrides[entity_id]
-        else:
-            value = obs.raw_readings[entity_id]
-        # Apply delta_from_room: raw_readings stores the °C absolute temp;
-        # subtract the observation's room temp to get the delta.
-        if m_input.get("delta_from_room"):
-            value = value - obs.current_c
+            if m_input.get("delta_from_room"):
+                value = value - obs.current_c
         features[name] = value
 
     # Time-of-day sinusoidal features from observation wall clock
@@ -588,6 +585,35 @@ def build_feature_vector_from_raw(
     features["cos_hour"] = cos_h
 
     return [features.get(name, 0.0) for name in feature_order]
+
+
+def _apply_gates(
+    observations: list[Observation], model_inputs: list[dict[str, Any]],
+) -> tuple[list[Observation], list[dict[str, Any]]]:
+    """Replace each gated input by a plain input carrying its gated value.
+
+    Everything downstream (lag search, partialling, held-feature variance,
+    outlier protection) then sees zero while the gate is shut, and no reading
+    where the gate state is unknown.  Lag filtering runs on the gated delta,
+    as it does live.
+    """
+    gated = {i: f"gated:{i}" for i, m in enumerate(model_inputs) if m.get("gate_entity")}
+    if not gated:
+        return observations, model_inputs
+    plain = [
+        {**m, "entity_id": gated[i], "gate_entity": "", "delta_from_room": False}
+        if i in gated else m
+        for i, m in enumerate(model_inputs)
+    ]
+    resolved: list[Observation] = []
+    for obs in observations:
+        readings = dict(obs.raw_readings)
+        for i, key in gated.items():
+            value = input_reading(obs.raw_readings, model_inputs[i], obs.current_c)
+            if value is not None:
+                readings[key] = value
+        resolved.append(replace(obs, raw_readings=readings))
+    return resolved, plain
 
 
 # ── Retrospective EMA + auto lag-tau detection ─────────────────────────
@@ -2621,7 +2647,10 @@ def weighted_least_squares(
     # the pre-B equilibrium-only filter (|room_rate| < threshold). Removed the
     # 0.1 floor from initial B5 — study sweep needs to vary this knob freely.
     _outlier_room_rate = room_rate_threshold * admission_outlier_multiplier
-    eligible = [o for o in observations if is_fit_eligible(o, _outlier_room_rate)]
+    eligible, m_inputs = _apply_gates(
+        [o for o in observations if is_fit_eligible(o, _outlier_room_rate)],
+        model_inputs or [],
+    )
 
     if len(eligible) < min_observations:
         return None
@@ -2629,7 +2658,6 @@ def weighted_least_squares(
     n = n_features
     if n < 2:
         return None
-    m_inputs = model_inputs or []
 
     base_eligible = [o for o in eligible if o.outdoor_temp_c is not None]
     if len(base_eligible) < min_observations:
@@ -3627,13 +3655,10 @@ def weighted_least_squares_rate(
         # leak into other coefficients.
         ok = True
         for feat_idx, m_input in enumerate(m_inputs):
-            entity_id = m_input.get("entity_id", "")
-            if not entity_id or entity_id not in o.raw_readings:
+            val = input_reading(o.raw_readings, m_input, o.current_c)
+            if val is None:
                 ok = False
                 break
-            val = o.raw_readings[entity_id]
-            if m_input.get("delta_from_room"):
-                val = val - o.current_c
             row[input_feature_indices[feat_idx]] = val
         if not ok:
             continue

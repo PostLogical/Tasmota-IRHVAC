@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 
 from .batch_learning import BatchResult
 from .greybox_observer import _BOUNDS_BY_NAME, GreyboxResult
-from .model_input_manager import tod_features
+from .model_input_manager import input_reading, tod_features
 
 
 # ── Tunable thresholds ────────────────────────────────────────────────────
@@ -350,16 +350,13 @@ def predict_idle_rate_wls(
     m_inputs = model_inputs or []
     for m_input in m_inputs:
         name = m_input.get("name", m_input.get("entity_id", ""))
-        entity_id = m_input.get("entity_id", "")
-        if not entity_id or entity_id not in raw_readings:
+        val = input_reading(raw_readings, m_input, t_a)
+        if val is None:
             return None
         try:
             idx = feature_order.index(name)
         except ValueError:
             return None
-        val = raw_readings[entity_id]
-        if m_input.get("delta_from_room"):
-            val = val - t_a
         x[idx] = val
 
     if "sin_hour" in feature_order:

@@ -148,6 +148,27 @@ class FeatureLayout:
 
 
 
+def input_reading(
+    raw_readings: dict[str, float], m_input: dict[str, Any], room_temp_c: float,
+) -> float | None:
+    """What one stored observation says about one model input.
+
+    Applies the gate and the delta exactly as live control does.  None when
+    the reading, or the state of its gate, was not stored.
+    """
+    entity_id = m_input.get("entity_id", "")
+    if not entity_id or entity_id not in raw_readings:
+        return None
+    gate_id = m_input.get("gate_entity", "")
+    if gate_id:
+        if gate_id not in raw_readings:
+            return None
+        if (raw_readings[gate_id] > 0.5) == bool(m_input.get("gate_invert", False)):
+            return 0.0
+    value = raw_readings[entity_id]
+    return value - room_temp_c if m_input.get("delta_from_room") else value
+
+
 class ModelInputManager:
     """Manages model input sensor values, lag filtering, and feature vector building."""
 
@@ -165,6 +186,9 @@ class ModelInputManager:
         # for all others it mirrors self.values.  Batch WLS applies
         # delta_from_room at regression time using the observation's current_c.
         self._raw_for_obs: list[float] = [0.0] * len(model_inputs)
+        # Gate entity → 1.0 active / 0.0 inactive, as of the last read.  An
+        # unavailable gate is absent, so learning can tell "shut" from "unknown".
+        self._gate_states: dict[str, float] = {}
         self.outdoor_temp: float | None = None
         # WLS family-B restructuring A3: outdoor_delta EMA state.
         # τ starts at 0 (instantaneous OD); on confirmed detection the
@@ -208,7 +232,7 @@ class ModelInputManager:
     def read_values(
         self,
         entity_states: dict[str, tuple[str, bool, str | None]],
-        room_temp_c: float | None = None,
+        reference_c: float | None = None,
     ) -> None:
         """Update model input values from resolved entity states.
 
@@ -217,10 +241,22 @@ class ModelInputManager:
                 PIController resolves these from hass.states before calling.
                 Also includes gate entity states when gate_entity is configured.
                 ``unit`` is the ``unit_of_measurement`` attribute (may be None).
-            room_temp_c: Current room temperature in °C.  Required for
-                delta_from_room inputs — the stored value becomes
-                (entity_temp_c − room_temp_c).
+            reference_c: Target temperature in °C.  Required for
+                delta_from_room inputs — the value becomes
+                (entity_temp_c − reference_c).  The target, not the current
+                room temperature: feedforward answers "what does it take to
+                hold the target", and measuring from a room that is drifting
+                away would withdraw help just as it is needed.  The fit pairs
+                each delta with the room temperature of the same moment
+                (``input_reading``), so the coefficient is the same one.
         """
+        self._gate_states = {}
+        for m_input in self._model_inputs:
+            gate_id = m_input.get("gate_entity", "")
+            if gate_id and entity_states.get(gate_id, ("", False, None))[1]:
+                self._gate_states[gate_id] = (
+                    1.0 if entity_states[gate_id][0] in _ACTIVE_STATES else 0.0
+                )
         for i, m_input in enumerate(self._model_inputs):
             entity_id = m_input.get("entity_id", "")
             if not entity_id:
@@ -238,10 +274,10 @@ class ModelInputManager:
             except (ValueError, TypeError):
                 self.values[i] = 1.0 if state_str in _ACTIVE_STATES else 0.0
 
-            # Delta-from-room: convert entity temp to °C and subtract room temp.
+            # Delta-from-room: convert entity temp to °C and subtract the target.
             # _raw_for_obs gets the °C absolute temp (for batch WLS);
             # self.values gets the delta (for prediction / lag filter).
-            if m_input.get("delta_from_room") and room_temp_c is not None:
+            if m_input.get("delta_from_room") and reference_c is not None:
                 unit = entity_states[entity_id][2]
                 if unit not in (UnitOfTemperature.CELSIUS, UnitOfTemperature.FAHRENHEIT):
                     # Unit unknown — keep previous value rather than corrupt
@@ -257,7 +293,7 @@ class ModelInputManager:
                     self.values[i], unit, UnitOfTemperature.CELSIUS
                 )
                 self._raw_for_obs[i] = entity_temp_c
-                self.values[i] = entity_temp_c - room_temp_c
+                self.values[i] = entity_temp_c - reference_c
             else:
                 self._raw_for_obs[i] = self.values[i]
 
@@ -270,15 +306,14 @@ class ModelInputManager:
             # the computed delta is what gets zeroed, not the raw temperature.
             gate_id = m_input.get("gate_entity", "")
             if gate_id:
-                if gate_id not in entity_states or not entity_states[gate_id][1]:
+                if gate_id not in self._gate_states:
                     # Gate entity unavailable — keep last value (don't zero).
                     _LOGGER.debug(
                         "Gate entity '%s' for input '%s' unavailable, keeping value",
                         gate_id, m_input.get("name", "?"),
                     )
                 else:
-                    gate_state = entity_states[gate_id][0]
-                    gate_active = gate_state in _ACTIVE_STATES
+                    gate_active = self._gate_states[gate_id] > 0.5
                     gate_invert = m_input.get("gate_invert", False)
                     gate_open = gate_active != gate_invert
                     if not gate_open:
@@ -397,9 +432,10 @@ class ModelInputManager:
         Returns pre-EMA, pre-delta values for each model input, keyed by
         entity_id.  For delta_from_room inputs this is the °C-converted
         absolute temperature — batch WLS applies the delta transform at
-        regression time using the observation's current_c.
+        regression time using the observation's current_c.  Known gate
+        states are included under the gate's entity_id (1.0 active, 0.0 not).
         """
-        readings: dict[str, float] = {}
+        readings: dict[str, float] = dict(self._gate_states)
         for i, m_input in enumerate(self._model_inputs):
             entity_id = m_input.get("entity_id", "")
             if entity_id:

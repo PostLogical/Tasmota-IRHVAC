@@ -27,6 +27,8 @@ from typing import Any
 from scipy.special import ndtri as _ndtri
 from scipy.special import stdtr as _stdtr
 
+from .model_input_manager import input_reading
+
 
 # ── CUSUM anomaly detection constants ────────────────────────────────
 # Basseville & Nikiforov (1993), Detection of Abrupt Changes
@@ -604,14 +606,16 @@ def check_model_drift(
     return results
 
 
-def obs_raw_reading(o: Any, entity_id: str) -> float:
-    """Get a raw sensor reading from a v2 Observation by entity_id.
+def obs_input_reading(o: Any, m_input: dict[str, Any]) -> float:
+    """A stored observation's value for a model input, gate and delta applied.
 
-    Returns 0.0 if the observation doesn't have a reading for this entity.
+    Returns 0.0 if the observation doesn't have a reading for this input.
     """
-    if hasattr(o, "raw_readings") and isinstance(o.raw_readings, dict):
-        return float(o.raw_readings.get(entity_id, 0.0))
-    return 0.0
+    readings = getattr(o, "raw_readings", None)
+    if not isinstance(readings, dict):
+        return 0.0
+    room_c = getattr(o, "current_c", 0.0)
+    return float(input_reading(readings, m_input, room_c) or 0.0)
 
 
 def check_feature_diversity(
@@ -639,11 +643,10 @@ def check_feature_diversity(
     for j in range(model_input_start, n_features):
         input_idx = j - model_input_start
         name = feature_names[j] if j < len(feature_names) else f"feature_{j}"
-        entity_id = m_inputs[input_idx].get("entity_id", "") if input_idx < len(m_inputs) else ""
         active = sum(
             1 for o in observations
-            if abs(obs_raw_reading(o, entity_id)) > 1e-6
-        ) if entity_id else 0
+            if abs(obs_input_reading(o, m_inputs[input_idx])) > 1e-6
+        ) if input_idx < len(m_inputs) else 0
         if active / total_obs < min_activity_pct:
             starved.append(name)
     if starved:

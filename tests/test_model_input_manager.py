@@ -188,7 +188,7 @@ class TestDeltaFromRoom:
 
         mgr.read_values(
             {"sensor.living_room_temp": ("22.0", True, "°C")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.01
 
@@ -199,7 +199,7 @@ class TestDeltaFromRoom:
         # 71.6°F = 22°C, room = 20°C → delta = 2°C
         mgr.read_values(
             {"sensor.living_room_temp": ("71.6", True, "°F")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.1
 
@@ -209,7 +209,7 @@ class TestDeltaFromRoom:
 
         mgr.read_values(
             {"sensor.living_room_temp": ("22.0", True, "°C")},
-            room_temp_c=None,
+            reference_c=None,
         )
         # Raw value stored, no delta
         assert mgr.values[0] == 22.0
@@ -221,7 +221,7 @@ class TestDeltaFromRoom:
 
         mgr.read_values(
             {"sensor.living_room_temp": ("73.5", True, None)},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         # Should keep previous value, NOT treat 73.5 as °C
         assert mgr.values[0] == 1.5
@@ -233,7 +233,7 @@ class TestDeltaFromRoom:
 
         mgr.read_values(
             {"sensor.living_room_temp": ("22.0", True, "K")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 2.0
 
@@ -244,14 +244,14 @@ class TestDeltaFromRoom:
         # First call: unit unavailable, keeps default 0.0
         mgr.read_values(
             {"sensor.living_room_temp": ("71.6", True, None)},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 0.0  # Previous default
 
         # Second call: unit now available as °F
         mgr.read_values(
             {"sensor.living_room_temp": ("71.6", True, "°F")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.1
 
@@ -261,7 +261,7 @@ class TestDeltaFromRoom:
 
         mgr.read_values(
             {"input_boolean.stove": ("on", True, None)},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 1.0
 
@@ -271,7 +271,7 @@ class TestDeltaFromRoom:
 
         mgr.read_values(
             {"sensor.living_room_temp": ("18.0", True, "°C")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - (-2.0)) < 0.01
 
@@ -282,14 +282,14 @@ class TestDeltaFromRoom:
         # First read: compute delta
         mgr.read_values(
             {"sensor.living_room_temp": ("22.0", True, "°C")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.01
 
         # Second read: unavailable
         mgr.read_values(
             {"sensor.living_room_temp": ("", False, None)},
-            room_temp_c=19.0,
+            reference_c=19.0,
         )
         # Should keep 2.0, not recompute
         assert abs(mgr.values[0] - 2.0) < 0.01
@@ -306,7 +306,7 @@ class TestDeltaFromRoom:
                 "input_boolean.stove": ("on", True, None),
                 "sensor.living_room_temp": ("23.0", True, "°C"),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 1.0  # Stove: binary, unaffected
         assert abs(mgr.values[1] - 3.0) < 0.01  # Delta: 23 - 20
@@ -336,7 +336,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("on", True, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         # delta_from_room: 22 - 20 = 2.0, gate is on → value passes
         assert abs(mgr.values[0] - 2.0) < 0.01
@@ -350,7 +350,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("off", True, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 0.0
 
@@ -364,7 +364,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("on", True, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 0.0
 
@@ -378,7 +378,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("off", True, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.01
 
@@ -392,7 +392,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("on", True, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.01
 
@@ -402,7 +402,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("", False, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert abs(mgr.values[0] - 2.0) < 0.01
 
@@ -413,7 +413,7 @@ class TestGateEntity:
 
         mgr.read_values(
             {"sensor.hallway_temp": ("22.0", True, "°C")},
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         # Gate entity missing → keeps value (delta was recomputed but gate
         # unavailable path preserves it)
@@ -471,7 +471,7 @@ class TestGateEntity:
                 "sensor.hallway_temp": ("22.0", True, "°C"),
                 "binary_sensor.bunkroom_door": ("off", True, None),
             },
-            room_temp_c=20.0,
+            reference_c=20.0,
         )
         assert mgr.values[0] == 1.0  # Ungated stove: on
         assert mgr.values[1] == 0.0  # Gated door closed: zeroed
