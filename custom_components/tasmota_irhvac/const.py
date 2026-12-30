@@ -226,6 +226,7 @@ CONF_SUPPLEMENTAL_NAME = "name"
 CONF_SUPPLEMENTAL_ENTITY = "entity_id"
 CONF_SUPPLEMENTAL_SEED_HEAT = "seed_heat"
 CONF_SUPPLEMENTAL_SEED_COOL = "seed_cool"
+CONF_SUPPLEMENTAL_DELIVERING_ENTITY = "delivering_entity"  # on = heat reaches the room
 CONF_SUPPLEMENTAL_FAILURE_ENTITY = "failure_entity"  # on = source has failed
 CONF_SUPPLEMENTAL_FAILURE_THRESHOLD = "failure_threshold"
 CONF_SUPPLEMENTAL_RECOVERY_MARGIN = "recovery_margin"

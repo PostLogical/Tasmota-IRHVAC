@@ -64,8 +64,6 @@ class ControllerHook(Protocol):
 
     async def on_remote_change(self, reported_temp: float) -> bool: ...
 
-    def note_ir_sent(self) -> None: ...
-
     async def pi_tick(self, now: datetime | None = None) -> bool: ...
 
     async def sensor_changed(self, was_none: bool) -> bool: ...
@@ -173,9 +171,6 @@ class NullController:
 
     async def on_remote_change(self, reported_temp: float) -> bool:
         return False
-
-    def note_ir_sent(self) -> None:
-        pass
 
     async def pi_tick(self, now: datetime | None = None) -> bool:
         return False

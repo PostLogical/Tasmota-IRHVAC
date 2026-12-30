@@ -497,6 +497,10 @@ class BoundaryEstimator:
         if len(self._pending_events) > 5:
             self._pending_events.pop(0)
 
+    def drop_pending_changes(self) -> None:
+        """Forget changes whose room response is no longer the HP's own."""
+        self._pending_events.clear()
+
     def tick(self, room_rate: float, current_c: float, is_heating: bool) -> None:
         """Advance Layer 2 state each PI tick.
 

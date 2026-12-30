@@ -1,10 +1,10 @@
 """Override/selector control for supplemental heat/cool sources.
 
 Pure computation — no Home Assistant dependencies.  When a supplemental source
-(e.g., fireplace) is actively heating, the HP enters "tracking mode": it
-computes PI internally but doesn't send IR commands, deferring to the
-supplemental.  If the supplemental can't keep up (room stays cold past a
-threshold), the HP assists by resuming IR.
+(e.g., fireplace) is heating the room, the HP enters "tracking mode": the
+caller holds it at idle.  If the supplemental can't keep up (room stays cold
+past a threshold, or is cold when it takes over), the HP assists by running
+normally until the room recovers.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 class SupplementalResult:
     """Result of supplemental source evaluation."""
 
-    hp_should_send_ir: bool
+    hp_in_control: bool
     should_reset_hold_timer: bool
 
 
@@ -69,7 +69,7 @@ class SupplementalController:
             hp_setpoint: Current HP setpoint (for logging only).
         """
         was_tracking = self.tracking_mode
-        should_reset_hold_timer = False
+        was_in_charge = bool(self.tracking_sources)
 
         if not active_sources:
             # No supplemental active → HP is in charge
@@ -84,8 +84,7 @@ class SupplementalController:
                     self.tracking_sources if self.tracking_sources else "none",
                     pi_integral, hp_setpoint,
                 )
-                should_reset_hold_timer = True
-            return SupplementalResult(hp_should_send_ir=True, should_reset_hold_timer=should_reset_hold_timer)
+            return SupplementalResult(hp_in_control=True, should_reset_hold_timer=was_tracking)
 
         # At least one supplemental is active
         self.tracking_sources = active_sources
@@ -104,6 +103,9 @@ class SupplementalController:
         if error_c > self._deadband:
             if self.failure_start is None:
                 self.failure_start = now_mono
+            if not was_in_charge:
+                # Already cold: keep running rather than wait to notice.
+                self.assist_active = True
             time_below = now_mono - self.failure_start
             if time_below >= min_threshold:
                 if not self.assist_active:
@@ -131,6 +133,6 @@ class SupplementalController:
             )
 
         return SupplementalResult(
-            hp_should_send_ir=not self.tracking_mode,
-            should_reset_hold_timer=should_reset_hold_timer,
+            hp_in_control=not self.tracking_mode,
+            should_reset_hold_timer=was_tracking and not self.tracking_mode,
         )

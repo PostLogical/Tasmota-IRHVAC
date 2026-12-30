@@ -3299,9 +3299,9 @@ class TestSupplementalIntegration:
         state.state = "off"
         entity.hass.states.get.return_value = state
 
-        result = pi._evaluate_supplemental_override(error_c=1.0, now_mono=2000.0)
+        pi._evaluate_supplemental_override(error_c=1.0, now_mono=2000.0)
 
-        assert result is True
+        assert pi._supplemental.tracking_mode is False
         assert pi._last_setpoint_change_time is None
 
 
@@ -3388,12 +3388,16 @@ class TestAntiWindupNegativeClamp:
 # ── Tracking mode: IR suppressed on setpoint change (L1272) ─────────
 
 
-class TestTrackingModeIRSuppressed:
-    """Test that setpoint changes in tracking mode don't send IR."""
+class TestTrackingModeIdles:
+    """Deferring to a supplemental source holds the unit at idle."""
 
     @pytest.mark.asyncio
-    async def test_tracking_mode_suppresses_ir_send(self):
-        """When supplemental is active (tracking mode), setpoint updates but no IR sent."""
+    async def test_tracking_mode_sends_idle_once(self):
+        """Idle is sent, whatever the PI would ask for, and only once.
+
+        Until 2026-12 nothing was sent, which left the unit running on its
+        last command (see test_supplemental_handover.py).
+        """
         config = make_pi_config({
             "pi_supplemental_sources": [{
                 "name": "Pellet Stove",
@@ -3419,11 +3423,9 @@ class TestTrackingModeIRSuppressed:
         pi._supplemental.tracking_mode = True
         pi._supplemental.tracking_sources = ["Pellet Stove"]
 
-        send_needed = await pi._pi_tick()
-
-        # Setpoint should have been computed (error > 0 → setpoint > 22)
-        # but send not needed (tracking mode suppresses)
-        assert not send_needed
+        assert await pi._pi_tick()
+        assert pi._hp_setpoint == 16
+        assert not await pi._pi_tick()
 
 
 # ── Derivative (D) Term Tests ────────────────────────────────────────

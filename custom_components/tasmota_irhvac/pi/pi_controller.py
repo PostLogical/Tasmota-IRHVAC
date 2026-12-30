@@ -98,6 +98,7 @@ from ..const import (
     DEFAULT_PATH4_SUSTAINED_MINUTES,
     DEFAULT_PATH4_SUSTAINED_OVERTEMP_C,
     HP_ESTIMATED_HYSTERESIS_C,
+    CONF_SUPPLEMENTAL_DELIVERING_ENTITY,
     CONF_SUPPLEMENTAL_FAILURE_ENTITY,
     SENSOR_SILENCE_CONTROL_S,
     SENSOR_SILENCE_LEARNING_S,
@@ -646,11 +647,6 @@ class PIController:
         # boot, ambiguous). Reset to `None` by supplemental-override resets so
         # the next change isn't held.
         self._last_setpoint_change_time: float | None = None
-        # Setpoint the unit was last told, which differs from ``_hp_setpoint``
-        # while deferring to a supplemental source (IR suppressed).  None
-        # after a restart: unknown.
-        self._last_sent_setpoint: float | None = None
-        self._handover_pending: bool = False
         # Why this tick must not be learned from, or None.
         self._learning_block: str | None = None
         self._ff_settled_ticks: int = 0
@@ -688,6 +684,9 @@ class PIController:
             sources=supplemental_sources,
             deadband=self._pi_deadband,
         )
+
+        # Sources that have put heat into the room since they were switched on.
+        self._delivering_sources: set[str] = set()
 
         # Model inputs (replaces disturbance inputs for RLS)
         # Each: {"name": str, "entity_id": str, "seed_heat": float,
@@ -1255,9 +1254,9 @@ class PIController:
                     self._log_prefix,
                 )
 
-        # Shut down while deferring: the source may have stopped meanwhile.
-        if old_state is not None and old_state.attributes.get("tracking_mode") is True:
-            self._handover_pending = True
+        # Between burns only the past says that a source has taken over.
+        if old_state is not None:
+            self._delivering_sources = set(old_state.attributes.get("tracking_sources") or ())
 
         # Fallback: sync with restored _attr_target_temperature
         if self._desired_temp is None and e._attr_target_temperature is not None:
@@ -2791,7 +2790,6 @@ class PIController:
         old_desired = self._desired_temp
         self._desired_temp = desired_in_entity_unit
         self._hp_setpoint = reported_temp_ir_unit
-        self.note_ir_sent()
         # Bumpless transfer (P-cancel — see set_temperature for derivation).
         # Applied uniformly for any |Δr|; the previous >2°C "zero integral"
         # branch was removed alongside its set_temperature counterpart.
@@ -5702,10 +5700,13 @@ class PIController:
         _LOGGER.info("Learning snapshot restored")
 
     def _resolve_active_supplemental_sources(self, *, failed: bool = False) -> list[str]:
-        """Names of the switched-on sources that work (or, on request, failed).
+        """Names of the sources in charge of the room (or, on request, failed).
 
-        A source is failed while its optional failure entity is on.  If that
-        entity is missing or unavailable, the source is taken as working.
+        A source takes over once its delivering entity turns on, and keeps the
+        room through its own thermostat's cycling until it is switched off or
+        its failure entity turns on; then it has to deliver again.  Without a
+        delivering entity it takes over as soon as it is switched on.  An
+        unavailable entity changes nothing.
         """
         active: list[str] = []
         for source in self._supplemental.source_configs:
@@ -5717,15 +5718,29 @@ class PIController:
             state = self._hass.states.get(entity_id)
             if state is None or state.state in ("unavailable", "unknown"):
                 continue
-            if state.state in ("heat", "cool"):
-                failure_id = source.get(CONF_SUPPLEMENTAL_FAILURE_ENTITY)
-                failure = self._hass.states.get(failure_id) if failure_id else None
-                if (failure is not None and failure.state == STATE_ON) == failed:
-                    active.append(source.get("name", entity_id))
+            name = source.get("name", entity_id)
+            switched_on = state.state in ("heat", "cool")
+            has_failed = self._is_on(source.get(CONF_SUPPLEMENTAL_FAILURE_ENTITY))
+            if failed:
+                if switched_on and has_failed:
+                    active.append(name)
+                continue
+            if not switched_on or has_failed:
+                self._delivering_sources.discard(name)
+                continue
+            delivering_id = source.get(CONF_SUPPLEMENTAL_DELIVERING_ENTITY)
+            if not delivering_id or self._is_on(delivering_id):
+                self._delivering_sources.add(name)
+            if name in self._delivering_sources:
+                active.append(name)
         return active
 
-    def _evaluate_supplemental_override(self, error_c: float, now_mono: float) -> bool:
-        """Evaluate supplemental override and apply side-effects. Returns hp_should_send_ir."""
+    def _is_on(self, entity_id: str | None) -> bool:
+        state = self._hass.states.get(entity_id) if entity_id else None
+        return state is not None and state.state == STATE_ON
+
+    def _evaluate_supplemental_override(self, error_c: float, now_mono: float) -> None:
+        """Decide who heats the room and apply the side-effects."""
         active = self._resolve_active_supplemental_sources()
         result = self._supplemental.evaluate(
             error_c, now_mono, active,
@@ -5733,8 +5748,8 @@ class PIController:
         )
         if result.should_reset_hold_timer:
             self._last_setpoint_change_time = None
-        # While deferring, ``_hp_setpoint`` is not what the unit is running.
-        # A failed source leaves unmodelled heat behind it and may relight.
+        # While deferring, the source is what holds the room.  A failed
+        # source leaves unmodelled heat behind it and may relight.
         self._learning_block = (
             "supplemental_deferring" if self._supplemental.tracking_mode
             else "supplemental_failed"
@@ -5743,7 +5758,7 @@ class PIController:
         )
         if self._learning_block is not None:
             self._plant_id.cancel_observation()
-        return result.hp_should_send_ir
+            self._boundary_estimator.drop_pending_changes()
 
     def _deadband_integration_rate(self, abs_error: float) -> float:
         """Integration rate inside the deadband.
@@ -6167,7 +6182,7 @@ class PIController:
             return False
         # The room error is unknown, so a working supplemental source stays in
         # charge and an assist already under way continues.
-        hp_should_send_ir = self._evaluate_supplemental_override(0.0, self._monotonic())
+        self._evaluate_supplemental_override(0.0, self._monotonic())
         # Use RLS model for FF-only fallback (sensor unavailable)
         # outdoor_delta references desired temp (exogenous, no PV coupling)
         if self._pi_ff_enabled and self._inputs.outdoor_temp is not None:
@@ -6181,10 +6196,12 @@ class PIController:
         # else: ff_enabled but outdoor_temp None → keep frozen offset
         self._pi_integral = 0.0
         new_setpoint = round(max(self._min_temp_c, min(self._max_temp_c, desired_c + self._ff_offset)))
+        if self._supplemental.tracking_mode:
+            new_setpoint = int(self._min_temp_c if is_heating else self._max_temp_c)
         if new_setpoint != self._hp_setpoint:
             _LOGGER.info("%sPI fallback: setpoint %s -> %s (FF only)", self._log_prefix, self._hp_setpoint, new_setpoint)
             self._hp_setpoint = new_setpoint
-            return hp_should_send_ir
+            return True
         return False
 
     async def _pi_tick(self, now: datetime | None = None) -> bool:
@@ -6202,7 +6219,7 @@ class PIController:
             return False
         self._pi_tick_running = True
         try:
-            result = self._resolve_handover_send(await self._pi_tick_inner(now))
+            result = await self._pi_tick_inner(now)
             # Reschedule fallback timer after every tick
             if self._pi_timer_unsub:
                 self._pi_timer_unsub()
@@ -6213,31 +6230,6 @@ class PIController:
             return result
         finally:
             self._pi_tick_running = False
-
-    def note_ir_sent(self) -> None:
-        """Record that the unit now has the current setpoint."""
-        self._last_sent_setpoint = self._hp_setpoint
-
-    def _resolve_handover_send(self, send: bool) -> bool:
-        """Add the send a tick owes the unit after a deferral ends.
-
-        Setpoint changes made while deferring are not sent, and a later tick
-        only sends on a further change.  Without this the unit keeps running
-        on whatever it was last told.
-        """
-        if self._supplemental.tracking_mode:
-            self._handover_pending = True
-        elif self._handover_pending:
-            self._handover_pending = False
-            if self._hp_setpoint != self._last_sent_setpoint:
-                _LOGGER.info(
-                    "%sPI: heat pump taking over, sending setpoint %s (unit had %s)",
-                    self._log_prefix, self._hp_setpoint, self._last_sent_setpoint,
-                )
-                send = True
-        if send:
-            self.note_ir_sent()
-        return send
 
     def _passive_tick(self) -> bool:
         """Observation-only tick when hvac_mode=OFF.
@@ -6649,7 +6641,7 @@ class PIController:
 
         # Evaluate supplemental heat source override (selector control)
         now_mono = self._monotonic()
-        hp_should_send_ir = self._evaluate_supplemental_override(error, now_mono)
+        self._evaluate_supplemental_override(error, now_mono)
 
         # Smith predictor: compensate transport delay (Åström Ch. 7 §7.3,
         # I-PI variant per Normey-Rico & Camacho 2007).
@@ -7369,16 +7361,24 @@ class PIController:
             hp_observation_usable = False
             hp_estimated_active = False
 
+        # Deferring to a supplemental source: the HP is held at idle (ladder
+        # below), so the room says nothing about it.
+        deferring = self._supplemental.tracking_mode
+        if deferring:
+            hp_observation_usable = False
+            hp_estimated_active = False
+
         # Conditional integration, by direction (clamping anti-windup).  An idle
         # HP is saturated at zero output: integrating toward still less output
         # is windup, integrating toward more is the only thing that restarts
         # it.  Blocking both locked a cold zone out for 7.5 h (2026-12-30).
-        # A probe or the over-temp regime holds the HP down on purpose, so
-        # there the error says nothing about the PI and both are blocked.
+        # A probe, the over-temp regime or deferring to another source holds
+        # the HP down on purpose, so there the error says nothing about the PI and both are blocked.
         held_down = (
             probe_result.force_min_setpoint
             or cusum_probe_result.force_setpoint is not None
             or self._overtemp_regime
+            or deferring
         )
         wants_more_output = avg_error > 0 if is_heating else avg_error < 0
         idle_blocks_integration = not hp_estimated_active and (
@@ -7574,12 +7574,16 @@ class PIController:
         # NOT write self._hp_setpoint; the chosen value flows through the
         # single writer in the commit gate below.  Precedence is deliberate
         # and lives in branch ORDER (highest first):
-        #   1. regime (cal-band) probe force
-        #   2. overtemp safety regime
-        #   3. CUSUM probe force
-        #   4. PI midpoint-crossing hysteresis (normal control)
+        #   1. deferring to a supplemental source
+        #   2. regime (cal-band) probe force
+        #   3. overtemp safety regime
+        #   4. CUSUM probe force
+        #   5. PI midpoint-crossing hysteresis (normal control)
         new_setpoint = old_hp_setpoint
-        if probe_result.force_min_setpoint:
+        if deferring:
+            # Another source heats the room: idle in one step.
+            new_setpoint = int(self._min_temp_c if is_heating else self._max_temp_c)
+        elif probe_result.force_min_setpoint:
             # Regime probe is actively forcing HP to min to observe room
             # rate without HP contribution. Probe wins over PI math; the
             # hysteresis below would otherwise re-round `clamped_setpoint`
@@ -7660,7 +7664,7 @@ class PIController:
             else:
                 time_since_last = now_mono - self._last_setpoint_change_time
                 can_change = time_since_last >= self._SETPOINT_HOLD_SECONDS
-            if abs_error > 1.0 or probe_force_active:
+            if abs_error > 1.0 or probe_force_active or deferring:
                 # Large error = urgent demand, bypass hold.  A probe force also
                 # bypasses: the dwell hold is anti-chatter for PI control, but a
                 # probe is a deliberate observation action on its own state-
@@ -7807,7 +7811,8 @@ class PIController:
         # Now reads ``self._hp_setpoint`` AFTER the tick's decision, so
         # the residual is "current action minus current prediction"
         # rather than the prior 1-tick-lagged version.
-        if x is not None and not obs_clamped and not self._room_silent:
+        if (x is not None and not obs_clamped and not self._room_silent
+                and self._learning_block is None):
             cusum_residual = (float(self._hp_setpoint) - desired_c) - rls.predict(x)
             self._update_cusum(
                 cusum_residual, now_mono, is_heating, is_cooling,
@@ -7820,14 +7825,6 @@ class PIController:
         # semantics: True when an IR command needs to be sent (committed
         # change + non-tracking mode), False otherwise.
         if sp_change_committed:
-            if not hp_should_send_ir:
-                # Tracking mode: update internal setpoint but don't send IR.
-                _LOGGER.debug(
-                    "%sPI tracking: setpoint %s -> %s (IR suppressed, override by %s)",
-                    self._log_prefix, old_hp_setpoint, new_setpoint,
-                    ", ".join(self._supplemental.tracking_sources),
-                )
-                return False
             _LOGGER.info(
                 "%sPI: error=%.1f smith=%.2f P=%.1f I=%.1f D=%.1f FF=%.1f raw=%.1f setpoint %s -> %s",
                 self._log_prefix, error, smith_correction, p_term, i_term, d_term, self._ff_offset,
@@ -7856,13 +7853,14 @@ class PIController:
             if not probe_force_active:
                 self._last_setpoint_change_time = now_mono
                 self._metrics.record_setpoint_change()
-                self._boundary_estimator.record_setpoint_change(
-                    mono_time=now_mono,
-                    old_setpoint=int(old_hp_setpoint),
-                    new_setpoint=new_setpoint,
-                    current_c=current_c,
-                    room_rate=self._room_temp_rate,
-                )
+                if self._learning_block is None:
+                    self._boundary_estimator.record_setpoint_change(
+                        mono_time=now_mono,
+                        old_setpoint=int(old_hp_setpoint),
+                        new_setpoint=new_setpoint,
+                        current_c=current_c,
+                        room_rate=self._room_temp_rate,
+                    )
                 # Start τ observation on significant setpoint changes
                 if (self._pi_plant_id_enabled
                         and self._inputs.outdoor_temp is not None
