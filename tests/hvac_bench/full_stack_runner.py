@@ -83,6 +83,10 @@ class ModelInputSpec:
     lag_tau: int = 0
     clamp_min: float | None = None  # min in seed space (positive = warms room)
     clamp_max: float | None = None  # max in seed space
+    # Gate (e.g. a door contact): minute -> open.  Heat flows, and the entity
+    # reads "on", only while open.
+    gate_entity: str = ""
+    gate_schedule: Callable[[float], bool] | None = None
     # Derived by resolve() — not authored by tests.
     true_thermal_effect: float = field(init=False, default=0.0)
 
@@ -144,6 +148,8 @@ class FullStackConfig:
     # Outdoor/solar schedule overrides (callable: minute -> value)
     outdoor_schedule: Callable[[float], float] | None = None
     solar_schedule: Callable[[float], float] | None = None
+    # Room temperature at the start; None starts at ``desired_c``.
+    initial_room_c: float | None = None
     # Optional time-varying user setpoint (callable: minute -> °C). None keeps
     # the constant ``desired_c`` (default — no behavior change for callers that
     # don't set it). Used for reference step-test / square-wave excitation.
@@ -533,6 +539,8 @@ def run_full_stack(
             entry["clamp_min"] = mi.clamp_min
         if mi.clamp_max is not None:
             entry["clamp_max"] = mi.clamp_max
+        if mi.gate_entity:
+            entry["gate_entity"] = mi.gate_entity
         pi_model_inputs.append(entry)
 
     # Create adapter
@@ -573,7 +581,8 @@ def run_full_stack(
         initial_outdoor = config.outdoor_schedule(0)
     model = ThermalModel2R2C(
         profile=profile,
-        initial_temp=config.desired_c,
+        initial_temp=(config.desired_c if config.initial_room_c is None
+                      else config.initial_room_c),
         outdoor_temp=initial_outdoor,
         sensor_noise_sigma=config.noise_sigma,
         noise_seed=config.noise_seed,
@@ -742,6 +751,8 @@ def run_full_stack(
                 # convert to delta against current room temp before applying
                 # the per-unit heat rate.
                 feature_val = val - model.room_temp if mi.delta_from_room else val
+                if mi.gate_schedule is not None and not mi.gate_schedule(minute):
+                    feature_val = 0.0
                 q_total = mi.true_thermal_effect * feature_val
                 if mi.input_role == "adjacent_zone":
                     # Party-wall coupling: all heat enters at the wall node.
@@ -804,6 +815,9 @@ def run_full_stack(
                 val = input_values[mi.name]
                 unit = "°C" if mi.delta_from_room else None
                 adapter.mock_states.set(mi.entity_id, val, unit)
+                if mi.gate_schedule is not None:
+                    adapter.mock_states.set(
+                        mi.gate_entity, "on" if mi.gate_schedule(minute) else "off")
 
             # Sim-time wall clock: shift the outer freeze via the factory.
             # move_to() is O(1) — no module-hash invalidation. The outer
