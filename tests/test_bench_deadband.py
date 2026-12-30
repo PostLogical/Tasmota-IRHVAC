@@ -528,6 +528,6 @@ class TestSummaryTable:
                     d_rev = p["reversals"] - vr["reversals"]
                     d_sp = p["setpoint_changes"] - vr["setpoint_changes"]
                     d_os = p["overshoot"] - vr["overshoot"]
-                    print(f"  {key:<35} {policy:<14} {d_itae:>+10.1f} {d_rev:>+12d} "
+                    print(f"  {key:<35} {policy:<14} {d_itae:>+10.1f} {d_rev:>+12.1f} "
                           f"{d_sp:>+12d} {d_os:>+12.2f}")
             print(f"{'=' * 110}")
