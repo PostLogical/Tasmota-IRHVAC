@@ -14,6 +14,10 @@
   "pi_controller": {
     "_current_room_temp_c": null,
     "_effective_desired_c": null,
+    "_feedback_trust": {
+      "cool": 0.0,
+      "heat": 0.0
+    },
     "_greybox": {
       "reason": "buffer empty",
       "state": "Failed"

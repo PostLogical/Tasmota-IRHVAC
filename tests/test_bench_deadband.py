@@ -126,7 +126,7 @@ class SimTrace:
 
 async def _run_sim(entity, room, duration_hours, desired_c,
                    outdoor_events=None, solar_fn=None, sensor_noise_std=0.0,
-                   dt_room=60.0, pi_interval=900.0):
+                   dt_room=60.0, pi_interval=900.0, noise_seed=42):
     """Run closed-loop simulation with real PIController and RoomModel."""
     import numpy as np
 
@@ -134,7 +134,7 @@ async def _run_sim(entity, room, duration_hours, desired_c,
     await pi.set_temperature(desired_c)
     pi._inputs.outdoor_temp = room.outdoor_temp
 
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(noise_seed)
     outdoor_events = sorted(outdoor_events or [], key=lambda e: e[0])
     event_idx = 0
     steps = int(duration_hours * 3600 / dt_room)
@@ -252,7 +252,7 @@ POLICIES = {
 
 async def _run_all_policies(room_factory, desired_c, duration_hours,
                             warmup_hours=6, outdoor_events=None,
-                            solar_fn=None, sensor_noise_std=0.0):
+                            solar_fn=None, sensor_noise_std=0.0, noise_seed=42):
     """Run all three policies from the same warmup equilibrium.
 
     Returns dict with keys "full-rate", "variable-rate", "suspend",
@@ -289,11 +289,16 @@ async def _run_all_policies(room_factory, desired_c, duration_hours,
         pi._inputs.outdoor_temp = room.outdoor_temp
 
         apply_policy(pi)
+        # The policies differ only in how the integral treats small errors.
+        # Hold the proportional response fixed at the tuned weight.
+        pi._feedback.trust.update(heat=1.0, cool=1.0)
+        pi._feedback.update = lambda *args, **kwargs: None
 
         trace = await _run_sim(entity, room, duration_hours, desired_c,
                                outdoor_events=outdoor_events,
                                solar_fn=solar_fn,
-                               sensor_noise_std=sensor_noise_std)
+                               sensor_noise_std=sensor_noise_std,
+                               noise_seed=noise_seed)
         results[policy_name] = _compute_metrics(trace, desired_c, outdoor_c)
 
     return results
@@ -422,6 +427,9 @@ EDGE_SCENARIOS = {
         "outdoor_events": _spring_outdoor_events(),
         "solar_fn": _spring_solar,
         "sensor_noise_std": SENSOR_NOISE,
+        # The room swings by 8 °C here, so one noise draw moves either
+        # policy's ITAE by up to 60 %.  Compare averages instead.
+        "noise_seeds": tuple(range(10)),
     },
 }
 
@@ -437,16 +445,24 @@ def ab_results():
     loop = asyncio.new_event_loop()
     results = {}
     for key, scen in ALL_SCENARIOS.items():
-        results[key] = loop.run_until_complete(
-            _run_all_policies(
-                room_factory=scen["room_factory"],
-                desired_c=scen["desired_c"],
-                duration_hours=scen["duration_hours"],
-                outdoor_events=scen.get("outdoor_events"),
-                solar_fn=scen.get("solar_fn"),
-                sensor_noise_std=scen.get("sensor_noise_std", 0.0),
+        runs = [
+            loop.run_until_complete(
+                _run_all_policies(
+                    room_factory=scen["room_factory"],
+                    desired_c=scen["desired_c"],
+                    duration_hours=scen["duration_hours"],
+                    outdoor_events=scen.get("outdoor_events"),
+                    solar_fn=scen.get("solar_fn"),
+                    sensor_noise_std=scen.get("sensor_noise_std", 0.0),
+                    noise_seed=seed,
+                )
             )
-        )
+            for seed in scen.get("noise_seeds", (42,))
+        ]
+        results[key] = runs[0]
+        for policy, metrics in results[key].items():
+            for name in ("itae", "reversals"):
+                metrics[name] = sum(r[policy][name] for r in runs) / len(runs)
     loop.close()
     return results
 

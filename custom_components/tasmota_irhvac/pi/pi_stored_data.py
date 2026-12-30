@@ -112,6 +112,9 @@ class PIExtraStoredData(ExtraStoredData):
     # that shifts the time-of-day tail.  Empty on legacy saves → positional
     # fallback.
     feature_names: list[str] = dataclasses.field(default_factory=list)
+    # Trust in feedforward per mode (FeedbackStrength).  Empty on older saves,
+    # which start untrusted: feedback is strong until the model proves itself.
+    feedback_trust: dict[str, float] = dataclasses.field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
@@ -173,6 +176,7 @@ class PIExtraStoredData(ExtraStoredData):
             "cusum_window_residuals": self.cusum_window_residuals,
             "anomaly_events": self.anomaly_events,
             "feature_names": self.feature_names,
+            "feedback_trust": self.feedback_trust,
         }
 
     @classmethod
@@ -252,6 +256,7 @@ class PIExtraStoredData(ExtraStoredData):
                 ],
                 anomaly_events=list(restored.get("anomaly_events", [])),
                 feature_names=list(restored.get("feature_names", [])),
+                feedback_trust=dict(restored.get("feedback_trust", {})),
             )
         except (KeyError, ValueError, TypeError, AttributeError):
             # Returning None lets callers fall through to the next

@@ -107,7 +107,8 @@ async def test_cold_room_keeps_the_heat_pump_until_it_recovers():
     assert rig.unit > 20
     await rig.tick(room=20.1)
     assert rig.unit > IDLE
-    await rig.tick(room=20.4)
+    # 0.3 recovery margin, on a reference the chatter bias may lift by 0.2
+    await rig.tick(room=20.6)
     assert rig.unit == IDLE
 
 

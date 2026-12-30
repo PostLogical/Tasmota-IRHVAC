@@ -232,6 +232,9 @@ async def test_path4_arms_after_sustained_overtemp_30min():
     pi = entity._pi
     pi._desired_temp = 20.0
     pi._cal_midpoint_warmup_pending = False
+    # Mild feedback, or it lowers the HP below the room and Path 1 arms first.
+    pi._feedback.update = lambda *a, **k: None
+    pi._feedback.trust["heat"] = 1.0
     # Room sustained at 1.6°C over desired (just above 1.5°C threshold),
     # HP commanded above room so Path 1 doesn't fire.
     entity._attr_current_temperature = 21.6

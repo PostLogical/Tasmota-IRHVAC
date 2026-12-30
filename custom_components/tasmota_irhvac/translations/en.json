@@ -270,7 +270,7 @@
           "pi_hp_capacity_profile": "HP Capacity Profile"
         },
         "data_description": {
-          "pi_setpoint_weight": "2-DOF PI setpoint weighting. At 1.0 (default), P reacts fully to setpoint changes. At 0.0, P only reacts to disturbances. Try 0.5 for less overshoot on setpoint changes.",
+          "pi_setpoint_weight": "How strongly the proportional term reacts to a temperature error once learning has proved itself. Before that the reaction is stronger, and it eases down to this value by itself. 0.15 (default) suits most rooms.",
           "pi_smith_enabled": "Enable Smith predictor for dead-time compensation. Requires IMC (τ estimate > 0). Adjusts proportional term to anticipate HP pipeline delay.",
           "pi_auto_perturb_enabled": "Automatically perturb the setpoint ±1°C when steady state is detected to accelerate plant identification. Temperature may vary ~1°C during learning cycles. Requires IMC (τ estimate > 0).",
           "pi_auto_perturb_window_start": "Optional: only start perturbation cycles during this time window (hour 0-23). Leave empty for anytime.",
@@ -606,7 +606,7 @@
           "pi_hp_capacity_profile": "HP Capacity Profile"
         },
         "data_description": {
-          "pi_setpoint_weight": "2-DOF PI setpoint weighting. At 1.0 (default), P reacts fully to setpoint changes. At 0.0, P only reacts to disturbances. Try 0.5 for less overshoot on setpoint changes.",
+          "pi_setpoint_weight": "How strongly the proportional term reacts to a temperature error once learning has proved itself. Before that the reaction is stronger, and it eases down to this value by itself. 0.15 (default) suits most rooms.",
           "pi_smith_enabled": "Enable Smith predictor for dead-time compensation. Requires IMC (τ estimate > 0). Adjusts proportional term to anticipate HP pipeline delay.",
           "pi_auto_perturb_enabled": "Automatically perturb the setpoint ±1°C when steady state is detected to accelerate plant identification. Temperature may vary ~1°C during learning cycles. Requires IMC (τ estimate > 0).",
           "pi_auto_perturb_window_start": "Optional: only start perturbation cycles during this time window (hour 0-23). Leave empty for anytime.",

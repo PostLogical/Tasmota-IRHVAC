@@ -258,7 +258,9 @@ class TestPIControllerGaps:
 
         # Room is ABOVE desired — overshooting in heat mode.
         # hp_setpoint (22) < room (23) → hp_no_output → integration frozen.
-        entity._attr_current_temperature = 23.0
+        hass.states.async_set(
+            "sensor.room_temp", "23.0", {"unit_of_measurement": "°C"})
+        await hass.async_block_till_done()
 
         await pi._pi_tick()
 

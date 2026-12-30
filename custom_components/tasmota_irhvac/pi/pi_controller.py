@@ -136,6 +136,7 @@ from ..const import (
 
 from .rls_model import RLSModel
 from .pi_stored_data import PIExtraStoredData
+from .feedback_strength import FeedbackStrength, data_trust
 from .model_input_manager import (
     FeatureLayout,
     FeatureSpec,
@@ -837,6 +838,7 @@ class PIController:
         # FF confidence (EMA-smoothed to prevent limit cycling from
         # tick-to-tick confidence changes near integer setpoint boundaries)
         self._ff_confidence: float = 1.0
+        self._feedback = FeedbackStrength()
 
         # Conditional integration freeze: track state for edge-triggered logging.
         self._integration_frozen: bool = False
@@ -1887,7 +1889,7 @@ class PIController:
                 seeds_now = self._heat_seeds if is_heating else self._cool_seeds
                 seed_offset = sum(s * xi for s, xi in zip(seeds_now, bumpless_x))
                 pred_old = rls.predict(bumpless_x)
-                alpha_old = min(rls.observation_count / 50.0, 1.0)
+                alpha_old = data_trust(rls.observation_count)
                 blended_old = (1.0 - alpha_old) * seed_offset + alpha_old * pred_old
                 ff_eff_old = blended_old * self._ff_confidence
 
@@ -1926,7 +1928,7 @@ class PIController:
                 seeds_now = self._heat_seeds if is_heating else self._cool_seeds
                 seed_offset = sum(s * xi for s, xi in zip(seeds_now, bumpless_x))
                 pred_new = rls.predict(bumpless_x)
-                alpha_new = min(rls.observation_count / 50.0, 1.0)
+                alpha_new = data_trust(rls.observation_count)
                 blended_new = (1.0 - alpha_new) * seed_offset + alpha_new * pred_new
                 ff_eff_new = blended_new * self._ff_confidence
                 delta_ff = ff_eff_new - ff_eff_old
@@ -2323,6 +2325,7 @@ class PIController:
             # Layout the RLS betas / seeds were written under, so restore can
             # remap by name if a model input is added/removed before reload.
             feature_names=list(self._features.names),
+            feedback_trust=dict(self._feedback.trust),
             lag_filter_states=self._inputs.get_lag_states(),
             heat_seeds_at_learn=list(self._heat_seeds),
             cool_seeds_at_learn=list(self._cool_seeds),
@@ -2413,6 +2416,7 @@ class PIController:
         self._metrics.controllable_cvh = data.controllable_cvh
         self._metrics.uncontrollable_cvh = data.uncontrollable_cvh
         self._metrics.ff_load_fraction = data.ff_load_fraction
+        self._feedback.restore(data.feedback_trust)
         # Restore RLS models if available. Pass seed_coefficients so that
         # if model inputs changed (different vector length), new inputs get
         # seeded instead of zeroed.
@@ -5192,6 +5196,7 @@ class PIController:
             integral_convergence=round(self._metrics.integral_convergence, 2),
             ff_offset=round(self._ff_offset, 2),
             ff_confidence=round(self._ff_confidence, 4),
+            feedback_trust={m: round(t, 3) for m, t in self._feedback.trust.items()},
             outdoor_temp=self._inputs.outdoor_temp,
             sensor_unavailable=self._sensor_unavailable,
             sensor_recovery_pending=self._sensor_recovery_pending,
@@ -5544,6 +5549,7 @@ class PIController:
 
     def _reset_seeds(self, mode: str | None = None) -> None:
         """Reset RLS models to seed values from config (no integral change)."""
+        self._feedback.reset(mode)
         n = self._rls_heat.n  # same for both models
 
         if mode in (None, "heat"):  # pragma: no branch — reset mode-scoped branch covered partially
@@ -6711,10 +6717,9 @@ class PIController:
             # observation_count reflects the batch's n_eligible (batch is the
             # sole estimator). Anchors to seeds until enough data has informed
             # the model.
-            MIN_OBS_FOR_FULL_TRUST = 50
             seed_offset = sum(s * xi for s, xi in zip(seeds, x))
             rls_offset = rls.predict(x)
-            alpha = min(rls.observation_count / MIN_OBS_FOR_FULL_TRUST, 1.0)
+            alpha = data_trust(rls.observation_count)
             blended_offset = (1.0 - alpha) * seed_offset + alpha * rls_offset
 
             # Integral-based FF confidence: when the integral opposes the FF
@@ -7405,6 +7410,8 @@ class PIController:
             )
         self._integration_frozen = skip_integration
 
+        feedback_mode = "heat" if is_heating else "cool"
+        integral_before = self._pi_integral
         if in_deadband:
             self._ff_settled_ticks += 1
             # Full-rate integration in deadband: accumulate the actual error.
@@ -7428,11 +7435,15 @@ class PIController:
             # Track integral baseline for batch observation metadata.
             self._prev_integral_for_oodb = self._pi_integral
 
-            # P-term with setpoint weighting (2-DOF, Åström & Hägglund).
+            # P-term on the error beyond the deadband, stronger while
+            # feedforward is unproven (see feedback_strength).
             # Smith correction only applied when it prevents overshoot
             # (same sign as error) — don't fight recovery when signs differ.
             effective_smith = smith_correction if smith_correction * error > 0 else 0.0
-            p_term = self._pi_kp * self._pi_setpoint_weight * (error - effective_smith)
+            p_term = self._feedback.p_term(
+                feedback_mode, error - effective_smith, kp=self._pi_kp,
+                weight=self._pi_setpoint_weight, deadband=self._pi_deadband,
+            )
             if not skip_integration:
                 self._pi_integral += avg_error * dt_factor
 
@@ -7475,22 +7486,31 @@ class PIController:
         )
 
         i_term = self._pi_ki * self._pi_integral
+        if not held_down:
+            self._feedback.update(
+                feedback_mode, dt_seconds,
+                observation_count=rls.observation_count if self._pi_ff_enabled else 0,
+                feedback_c=p_term + i_term,
+            )
         d_term = self._pi_d_filtered
         raw_setpoint = desired_c + p_term + i_term + d_term + self._ff_offset
         self._last_raw_setpoint = raw_setpoint
         clamped_setpoint = max(self._min_temp_c, min(self._max_temp_c, raw_setpoint))
 
-        # Back-calculation anti-windup: cap integral at the value that
-        # produces the clamped output.  Skipped when conditional integration
-        # already froze the integrator — the two mechanisms serve the same
-        # purpose and the freeze is the tighter constraint.
+        # Anti-windup at the setpoint limits.  The integral may hold no more
+        # than takes desired + FF to the limit, and does not grow further into
+        # a limit already reached.  The proportional term is left out of that
+        # sum on purpose: it fades by itself as the error closes, so charging
+        # its excess to the integral would erase a correction that is still
+        # needed, or drive it to the opposite sign.
         if clamped_setpoint != raw_setpoint and not skip_integration:
+            limit = (clamped_setpoint - desired_c - self._ff_offset) / self._pi_ki
             if raw_setpoint > clamped_setpoint and self._pi_integral > 0:
-                max_i = (clamped_setpoint - desired_c - p_term - self._ff_offset) / self._pi_ki
-                self._pi_integral = min(self._pi_integral, max_i)
+                self._pi_integral = min(
+                    self._pi_integral, max(limit, 0.0), max(integral_before, 0.0))
             elif raw_setpoint < clamped_setpoint and self._pi_integral < 0:
-                min_i = (clamped_setpoint - desired_c - p_term - self._ff_offset) / self._pi_ki
-                self._pi_integral = max(self._pi_integral, min_i)
+                self._pi_integral = max(
+                    self._pi_integral, min(limit, 0.0), min(integral_before, 0.0))
 
         # Quantization-error feedback: nudge integral so clamped_setpoint
         # lands near an integer, preventing limit cycles from 1°C HP steps.

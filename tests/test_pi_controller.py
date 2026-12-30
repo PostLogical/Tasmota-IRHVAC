@@ -422,9 +422,11 @@ class TestPIMath:
         assert setpoint_weight_05 <= setpoint_weight_1
 
     @pytest.mark.asyncio
-    async def test_adaptive_setpoint_weight(self, pi_entity):
-        """2-DOF setpoint weight: p_term = kp * b * error."""
-        pi_entity._pi._pi_setpoint_weight = 0.5  # b = 0.5
+    @pytest.mark.parametrize("trust,setpoint", [(1.0, 23), (0.0, 24)])
+    async def test_adaptive_setpoint_weight(self, pi_entity, trust, setpoint):
+        """The weight applies once feedforward is trusted; before, P is stronger."""
+        pi_entity._pi._pi_setpoint_weight = 0.15
+        pi_entity._pi._feedback.trust["heat"] = trust
         pi_entity._pi._pi_kp = 1.5
         pi_entity._pi._pi_ki = 0.0  # No integral to simplify
         pi_entity._attr_current_temperature = 19.0  # °C
@@ -435,9 +437,8 @@ class TestPIMath:
 
         await pi_entity._pi._pi_tick()
 
-        # p_term = kp * b * error = 1.5 * 0.5 * 3.0 = 2.25
-        # setpoint = desired + p_term = 22 + 2.25 = 24.25
-        assert pi_entity._pi._hp_setpoint == pytest.approx(24.0, abs=0.5)
+        # 2.5 °C beyond the deadband: 1.5 * 0.3 * 2.5 = 1.1, or 1.5 * 0.6 * 2.5 = 2.25
+        assert pi_entity._pi._hp_setpoint == setpoint
 
     @pytest.mark.asyncio
     async def test_2dof_p_term_correct_formula(self, pi_entity):
@@ -7475,7 +7476,7 @@ class TestSubsystemToggles:
         config = make_pi_config()
         entity = FakePIEntity(config)
         pi = entity._pi
-        entity._attr_current_temperature = 20.0
+        entity._attr_current_temperature = 21.2
         pi._desired_temp = 22.0
         pi._hp_setpoint = 22.0
         pi._pi_integral = 0.0
@@ -7493,7 +7494,7 @@ class TestSubsystemToggles:
         # Ticks 2-5: outdoor unavailable, FF frozen, integral compensates.
         # Advance tick time to get meaningful dt for integration.
         for _ in range(4):
-            entity._attr_current_temperature = 20.0  # Still below target
+            entity._attr_current_temperature = 21.2  # Still below target
             pi._pi_last_tick_time = time.monotonic() - 900  # 15 min gap
             await pi._pi_tick()
 

@@ -1587,6 +1587,8 @@ class TickOutput:
     # freezing). Useful for distinguishing "supervisor inactive because HP
     # off" from "supervisor inactive because no chatter".
     hp_estimated_active_state: bool = True
+    # Trust in feedforward per mode, 0 (feedback pushes hard) to 1.
+    feedback_trust: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to the legacy `get_full_diagnostics()` wire format.
@@ -1649,6 +1651,7 @@ class TickOutput:
         out["_supervisor_nudge_c"] = self.supervisor_nudge_c
         out["_qref_bias"] = self.qref_bias
         out["_hp_estimated_active_state"] = self.hp_estimated_active_state
+        out["_feedback_trust"] = dict(self.feedback_trust)
         out["_current_room_temp_c"] = self.current_room_temp_c
         return out
 
@@ -1756,6 +1759,7 @@ class TickOutput:
             supervisor_nudge_c=data.get("_supervisor_nudge_c", 0.0),
             qref_bias=data.get("_qref_bias", 0.0),
             hp_estimated_active_state=data.get("_hp_estimated_active_state", True),
+            feedback_trust=dict(data.get("_feedback_trust", {})),
             current_room_temp_c=data.get("_current_room_temp_c"),
         )
 
