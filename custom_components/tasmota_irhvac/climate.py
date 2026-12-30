@@ -2232,6 +2232,9 @@ class TasmotaIrhvac(RestoreEntity, ClimateEntity):
             )
             return
 
+        if payload_data["Power"] == STATE_ON and self._state_mode != "StoreOnly":
+            self._controller.note_ir_sent()
+
         self._state_mode = DEFAULT_STATE_MODE
         for key in self._toggle_list:
             setattr(self, "_" + key.lower(), "off")

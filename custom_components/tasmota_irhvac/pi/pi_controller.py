@@ -631,6 +631,13 @@ class PIController:
         # boot, ambiguous). Reset to `None` by supplemental-override resets so
         # the next change isn't held.
         self._last_setpoint_change_time: float | None = None
+        # Setpoint the unit was last told, which differs from ``_hp_setpoint``
+        # while deferring to a supplemental source (IR suppressed).  None
+        # after a restart: unknown.
+        self._last_sent_setpoint: float | None = None
+        self._handover_pending: bool = False
+        # Why this tick must not be learned from, or None.
+        self._learning_block: str | None = None
         self._ff_settled_ticks: int = 0
         self._sensor_unavailable: bool = False
         self._sensor_recovery_pending: bool = False
@@ -1229,6 +1236,10 @@ class PIController:
                     "pi_event_log_enabled=False)",
                     self._log_prefix,
                 )
+
+        # Shut down while deferring: the source may have stopped meanwhile.
+        if old_state is not None and old_state.attributes.get("tracking_mode") is True:
+            self._handover_pending = True
 
         # Fallback: sync with restored _attr_target_temperature
         if self._desired_temp is None and e._attr_target_temperature is not None:
@@ -2760,6 +2771,7 @@ class PIController:
         old_desired = self._desired_temp
         self._desired_temp = desired_in_entity_unit
         self._hp_setpoint = reported_temp_ir_unit
+        self.note_ir_sent()
         # Bumpless transfer (P-cancel — see set_temperature for derivation).
         # Applied uniformly for any |Δr|; the previous >2°C "zero integral"
         # branch was removed alongside its set_temperature counterpart.
@@ -5691,6 +5703,12 @@ class PIController:
         )
         if result.should_reset_hold_timer:
             self._last_setpoint_change_time = None
+        # While deferring, ``_hp_setpoint`` is not what the unit is running.
+        self._learning_block = (
+            "supplemental_deferring" if self._supplemental.tracking_mode else None
+        )
+        if self._learning_block is not None:
+            self._plant_id.cancel_observation()
         return result.hp_should_send_ir
 
     def _deadband_integration_rate(self, abs_error: float) -> float:
@@ -6018,6 +6036,9 @@ class PIController:
         is_heating = e._attr_hvac_mode == HVACMode.HEAT
         if not is_heating and e._attr_hvac_mode not in (HVACMode.COOL, HVACMode.DRY):
             return False
+        # The room error is unknown, so a working supplemental source stays in
+        # charge and an assist already under way continues.
+        hp_should_send_ir = self._evaluate_supplemental_override(0.0, self._monotonic())
         # Use RLS model for FF-only fallback (sensor unavailable)
         # outdoor_delta references desired temp (exogenous, no PV coupling)
         if self._pi_ff_enabled and self._inputs.outdoor_temp is not None:
@@ -6034,7 +6055,7 @@ class PIController:
         if new_setpoint != self._hp_setpoint:
             _LOGGER.info("%sPI fallback: setpoint %s -> %s (FF only)", self._log_prefix, self._hp_setpoint, new_setpoint)
             self._hp_setpoint = new_setpoint
-            return True
+            return hp_should_send_ir
         return False
 
     async def _pi_tick(self, now: datetime | None = None) -> bool:
@@ -6052,7 +6073,7 @@ class PIController:
             return False
         self._pi_tick_running = True
         try:
-            result = await self._pi_tick_inner(now)
+            result = self._resolve_handover_send(await self._pi_tick_inner(now))
             # Reschedule fallback timer after every tick
             if self._pi_timer_unsub:
                 self._pi_timer_unsub()
@@ -6063,6 +6084,31 @@ class PIController:
             return result
         finally:
             self._pi_tick_running = False
+
+    def note_ir_sent(self) -> None:
+        """Record that the unit now has the current setpoint."""
+        self._last_sent_setpoint = self._hp_setpoint
+
+    def _resolve_handover_send(self, send: bool) -> bool:
+        """Add the send a tick owes the unit after a deferral ends.
+
+        Setpoint changes made while deferring are not sent, and a later tick
+        only sends on a further change.  Without this the unit keeps running
+        on whatever it was last told.
+        """
+        if self._supplemental.tracking_mode:
+            self._handover_pending = True
+        elif self._handover_pending:
+            self._handover_pending = False
+            if self._hp_setpoint != self._last_sent_setpoint:
+                _LOGGER.info(
+                    "%sPI: heat pump taking over, sending setpoint %s (unit had %s)",
+                    self._log_prefix, self._hp_setpoint, self._last_sent_setpoint,
+                )
+                send = True
+        if send:
+            self.note_ir_sent()
+        return send
 
     def _passive_tick(self) -> bool:
         """Observation-only tick when hvac_mode=OFF.
@@ -7550,7 +7596,9 @@ class PIController:
             # then the calibration-band catch-all.
             wls_result: BufferAddResult | None = None
             upstream_rej: str | None = None
-            if x is None:
+            if self._learning_block is not None:
+                upstream_rej = self._learning_block
+            elif x is None:
                 upstream_rej = "ff_disabled"
             elif self._overtemp_regime:
                 upstream_rej = "overtemp_regime"
@@ -7578,7 +7626,14 @@ class PIController:
             # Grey-box buffer gets ALL observations (including HP-off) when
             # data is complete — greybox learns from room_rate + outdoor temp
             # independently of FF.
-            gb_result = self._greybox_buffer.add(obs)
+            gb_result = (
+                self._greybox_buffer.add(obs) if self._learning_block is None
+                else BufferAddResult(
+                    admitted=False, rejection_reason=self._learning_block,
+                    candidate_score=None, evicted_timestamp=None,
+                    min_incumbent_score=None, policy_name="",
+                )
+            )
             # Capture per-tick observation context for the typed tick output.
             # `admitted` reflects ACTUAL buffer admission, not "add() was
             # called" — a candidate that loses on leverage to a full buffer
