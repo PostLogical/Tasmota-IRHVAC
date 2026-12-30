@@ -98,7 +98,6 @@ from ..const import (
     DEFAULT_PATH4_SUSTAINED_OVERTEMP_C,
     HP_ESTIMATED_HYSTERESIS_C,
     ROOM_SENSOR_STUCK_HOURS,
-    UNDERSERVED_IDLE_RECOVERY_MINUTES,
     DEFAULT_PI_BATCH_WLS_ENABLED,
     DEFAULT_PI_DEADBAND,
     DEFAULT_PI_ENABLED,
@@ -850,8 +849,6 @@ class PIController:
         #   so the threshold survives cadence changes.
         self._mode_just_flipped_to_heat: bool = False
         self._sustained_overtemp_minutes: float = 0.0
-        # Continuous minutes the room has been under-served with the HP idle.
-        self._underserved_idle_minutes: float = 0.0
 
         # Track previous HVAC mode to detect mode changes — over-temp regime
         # state and the latch are direction-aware (heat vs cool), so they must
@@ -6264,7 +6261,6 @@ class PIController:
             # accumulated time is direction-dependent (heat vs cool) and
             # cannot carry across mode flips.
             self._sustained_overtemp_minutes = 0.0
-            self._underserved_idle_minutes = 0.0
             if e._attr_hvac_mode == HVACMode.HEAT:
                 self._mode_just_flipped_to_heat = True
         self._prev_hvac_mode = e._attr_hvac_mode
@@ -7191,41 +7187,26 @@ class PIController:
             hp_observation_usable = False
             hp_estimated_active = False
 
+        # Conditional integration, by direction (clamping anti-windup).  An idle
+        # HP is saturated at zero output: integrating toward still less output
+        # is windup, integrating toward more is the only thing that restarts
+        # it.  Blocking both locked a cold zone out for 7.5 h (2026-12-30).
+        # A probe or the over-temp regime holds the HP down on purpose, so
+        # there the error says nothing about the PI and both are blocked.
+        held_down = (
+            probe_result.force_min_setpoint
+            or cusum_probe_result.force_setpoint is not None
+            or self._overtemp_regime
+        )
+        wants_more_output = avg_error > 0 if is_heating else avg_error < 0
+        idle_blocks_integration = not hp_estimated_active and (
+            held_down or not wants_more_output
+        )
         skip_integration = (
             (is_heating and self._hp_setpoint <= self._min_temp_c and error < 0)
             or (is_cooling and self._hp_setpoint >= self._max_temp_c and error > 0)
-            or not hp_estimated_active
+            or idle_blocks_integration
         )
-        # Under-served recovery: an idle HP normally means the integrator has
-        # no actuator authority, but when the room is on the wrong side of the
-        # occupant setpoint the idle state is the controller's OWN doing and
-        # the integral is the only term that can end it.  Allow integration
-        # toward more output only, beyond the deadband, after the condition has
-        # persisted (normal cycling restarts by itself well before that; an
-        # immediate release was worse than none at 15-min ticks), and never
-        # while a probe is deliberately holding the HP down.  (The over-temp regime
-        # cannot be active here: it exits at overtemp_error <= 0.)  Capped
-        # below at the setpoint that re-engages the HP, so it cannot wind up
-        # while the command waits out the setpoint hold.
-        probe_forcing = (
-            probe_result.force_min_setpoint
-            or cusum_probe_result.force_setpoint is not None
-        )
-        if (
-            not hp_estimated_active
-            and not probe_forcing
-            and overtemp_error < -self._pi_deadband
-            and (avg_error > 0 if is_heating else avg_error < 0)
-        ):
-            self._underserved_idle_minutes += dt_seconds / 60.0
-        else:
-            self._underserved_idle_minutes = 0.0
-        underserved_recovery = (
-            self._underserved_idle_minutes >= UNDERSERVED_IDLE_RECOVERY_MINUTES
-        )
-        if underserved_recovery:
-            skip_integration = False
-        integral_before = self._pi_integral
 
         # Log transitions into/out of conditional integration freeze.
         if skip_integration and not self._integration_frozen:
@@ -7240,7 +7221,7 @@ class PIController:
             )
         elif not skip_integration and self._integration_frozen:
             _LOGGER.debug(
-                "%sIntegration unfrozen: HP active or room under-served "
+                "%sIntegration unfrozen: HP active or more output wanted "
                 "(setpoint=%d°C, room=%.1f°C, cal=[%.1f,%.1f], mid=%.1f)",
                 self._log_prefix, self._hp_setpoint, current_c,
                 cal_min, cal_max, cal_midpoint,
@@ -7277,27 +7258,6 @@ class PIController:
             p_term = self._pi_kp * self._pi_setpoint_weight * (error - effective_smith)
             if not skip_integration:
                 self._pi_integral += avg_error * dt_factor
-
-        if underserved_recovery:
-            # Smallest integer setpoint that flips the cal_midpoint gate back
-            # to active (integer because the HP takes whole degrees: a
-            # fractional cap could round down and leave the zone stuck).
-            # Never moves the integral backwards.
-            if is_heating:
-                restart_sp = math.ceil(
-                    current_c - cal_midpoint + HP_ESTIMATED_HYSTERESIS_C)
-            else:
-                restart_sp = math.floor(
-                    current_c - cal_midpoint - HP_ESTIMATED_HYSTERESIS_C)
-            i_limit = (
-                restart_sp - desired_c - p_term - self._ff_offset
-            ) / self._pi_ki
-            if is_heating:
-                self._pi_integral = max(
-                    integral_before, min(self._pi_integral, i_limit))
-            else:
-                self._pi_integral = min(
-                    integral_before, max(self._pi_integral, i_limit))
 
         # Leaky integrator: weak decay bounds integral growth universally.
         # α=0.9999 per nominal tick ≈ 10000-tick time constant (~104 days at

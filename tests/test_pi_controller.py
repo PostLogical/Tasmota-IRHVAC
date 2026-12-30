@@ -4681,14 +4681,12 @@ class TestConditionalIntegration:
         )
 
     @pytest.mark.asyncio
-    async def test_hp_at_min_but_error_positive_still_frozen_if_no_output(self):
-        """HP at min, room below target but above setpoint → hp_no_output → frozen.
+    async def test_hp_at_min_no_output_integrates_when_room_cold(self):
+        """HP at min with zero output, room below target → integral must grow.
 
-        Even though error is positive (room below target), the HP at
-        setpoint=16 when room=19°C has zero output (16 < 19 → HP thermostat
-        off).  Integration stays frozen until the setpoint rises above the
-        room temperature, or until the room has been stuck for
-        UNDERSERVED_IDLE_RECOVERY_MINUTES (see test_overtemp_regime_gate).
+        This used to assert the opposite.  The no-output freeze (9aa2dce) was
+        added to stop the integral winding DOWN while the HP was off; blocking
+        the upward direction too left a cold zone with nothing to restart it.
         """
         config = make_pi_config()
         entity = FakePIEntity(config)
@@ -4698,16 +4696,12 @@ class TestConditionalIntegration:
         pi._desired_temp = 21.0
         pi._hp_setpoint = 16  # At minimum, below room temp
         entity._attr_hvac_mode = HVACMode.HEAT
-        entity._attr_current_temperature = 19.0  # error = +2.0, but 16 < 19 → no output
+        entity._attr_current_temperature = 19.0  # error = +2.0
         pi._pi_integral = -3.0
 
-        integral_before = pi._pi_integral
         await pi._pi_tick()
 
-        # hp_no_output: setpoint (16) < room (19) → frozen despite positive error
-        assert abs(pi._pi_integral - integral_before) < 0.5, (
-            f"Should be frozen when HP has no output, got {pi._pi_integral}"
-        )
+        assert pi._pi_integral > -3.0
 
 
 class TestHPNoOutput:

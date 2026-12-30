@@ -323,13 +323,6 @@ HP_ESTIMATED_HYSTERESIS_C = 0.3
 DEFAULT_PATH4_SUSTAINED_OVERTEMP_C = 1.5
 DEFAULT_PATH4_SUSTAINED_MINUTES = 30.0
 
-# How long a room must sit on the under-served side of the occupant setpoint
-# with the HP estimated idle before the frozen integral may recover (capped at
-# the setpoint that restarts the HP).  This is a deadlock breaker, not normal
-# control: releasing immediately raised spring-day ITAE at 15-min ticks
-# (2.5 -> 3.9), while 60 min lowered it (1.9) and still broke the lockout.
-UNDERSERVED_IDLE_RECOVERY_MINUTES = 60.0
-
 # A room reading unchanged this long is reported as a stuck sensor.  Across
 # four zones, 2026-05..12, a working sensor never sat still longer than about
 # 4 h; the real failures ran 7 h to 6.6 days.
