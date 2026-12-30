@@ -967,6 +967,8 @@ class PIController:
         self._last_batch_timestamp: float | None = None
         self._last_batch_wallclock: str = ""  # ISO-8601 wall-clock time
         self._detected_lag_tau: dict[str, float] = {}  # input name → smoothed detected tau (seconds)
+        # mode → wall time of the newest observation already blended into β
+        self._last_blended_obs_time: dict[str, float] = {}
         self._detected_lag_tau_count: dict[str, int] = {}  # input name → consecutive consistent detections
         self._last_residual_patterns: list[HourlyResidualPattern] = []
         self._last_unlock_evaluation: list[UnlockEvaluationRecord] = []
@@ -1779,7 +1781,10 @@ class PIController:
         # Compute and cache κ before blending (needed for per-feature caps).
         # Gate on the fit-eligible count so κ is computed over the same regime
         # the fit will use (is_fit_eligible = the single-sourced predicate).
-        n_eligible = sum(1 for o in buffer.get_all() if is_fit_eligible(o))
+        eligible_times = [
+            o.wall_time for o in buffer.get_all() if is_fit_eligible(o)
+        ]
+        n_eligible = len(eligible_times)
         if n_eligible >= 2 * buffer.n_features:
             kappa = buffer.compute_condition_number()
             self._cached_kappa = kappa if not math.isinf(kappa) else None
@@ -1808,7 +1813,24 @@ class PIController:
                 )
                 result.recommend_update = False
 
+        # Same-data gate: the blend weighs the fit against the current β as if
+        # the two were independent.  Re-blending a fit whose data β already
+        # absorbed breaks that, and walks β all the way to the fit however
+        # uncertain it is (production 2026-12-21..30: one fit, every batch).
+        mode_key = "heat" if is_heating else "cool"
+        newest_eligible = max(eligible_times, default=0.0)
+        if result.recommend_update and (
+            0.0 < newest_eligible <= self._last_blended_obs_time.get(mode_key, 0.0)
+        ):
+            _LOGGER.info(
+                "%sBatch WLS: no new eligible observations since the last "
+                "applied update — not blending the same data again",
+                self._log_prefix,
+            )
+            result.recommend_update = False
+
         if result.recommend_update and result.beta_blended:
+            self._last_blended_obs_time[mode_key] = newest_eligible
             # Snapshot the FF the next tick *would* have produced under the
             # OLD β at the current operating point.  After the β write we
             # recompute it under the NEW β and adjust the integral so
@@ -3824,6 +3846,8 @@ class PIController:
                 TickEventKind.BUFFER_RESET,
                 BufferResetPayload(buffer="wls_cool", reason=reason, before_count=before),
             )
+        for key in ([mode] if mode else ["heat", "cool"]):
+            self._last_blended_obs_time.pop(key, None)
         # Learned lags came from the data just erased.
         for key in list(self._detected_lag_tau):
             if mode is None or key.endswith(f":{mode}"):

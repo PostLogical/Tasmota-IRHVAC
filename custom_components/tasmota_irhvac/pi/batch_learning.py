@@ -2098,6 +2098,7 @@ class BatchResult:
     n_outliers_excluded: int = 0  # observations excluded by residual filter
     held_features: set[int] = field(default_factory=set)  # indices held at current (insufficient variance)
     beta_std_err: list[float] = field(default_factory=list)  # per-coefficient standard error from WLS
+    beta_corr: list[list[float]] = field(default_factory=list)  # correlation of the coefficient errors; empty = treat as independent
     beta_blended: list[float] = field(default_factory=list)  # safe update after covariance-weighted blend
     blend_gains: list[float] = field(default_factory=list)  # per-coefficient Kalman gain K_i ∈ [0, 1]
     plant_snapshot: dict[str, Any] = field(default_factory=dict)  # plant ID state at batch time
@@ -3428,6 +3429,8 @@ def weighted_least_squares(
     # correlation structure).
     vif = _compute_vif_from_features(full_X, n, m_full)
 
+    beta_corr = _coefficient_correlation(full_X, std_err, n)
+
     # ── A5: sin/cos coefficient diagnostic ─────────────────────────────
     # WLS family-B restructuring hypothesis (Hollick 2020 / Bacher-Madsen
     # 2011 ancestry): pre-A1 the sin/cos pair absorbed missing T_out lag
@@ -3468,6 +3471,7 @@ def weighted_least_squares(
         recommend_update=False,
         held_features=held,
         beta_std_err=std_err,
+        beta_corr=beta_corr,
         feature_vif=vif,
         detected_tau=detected_tau,
         detected_tau_diagnostics=detected_tau_diagnostics,
@@ -4185,6 +4189,62 @@ MAX_STEP_ABS = 1.0
 DEFAULT_PRIOR_STD = 1.0
 
 
+def _coefficient_correlation(
+    X: list[list[float]], std_err: list[float], n: int,
+) -> list[list[float]]:
+    """Correlation of the coefficient errors, from the fit's design matrix.
+
+    Taken from (X'X)⁻¹ over the estimated features, so every solver path
+    (joint, FWL, base-only) gets one.  The scale still comes from each
+    coefficient's HAC std_err.  Held features stay uncorrelated.  Empty means
+    "unknown", and the blend then treats coefficients as independent.
+    """
+    active = [i for i in range(n) if i < len(std_err) and math.isfinite(std_err[i])]
+    if not _NUMPY_AVAILABLE or len(active) < 2 or len(X) <= len(active):
+        return []
+    A = np.asarray([[row[i] for i in active] for row in X], dtype=float)
+    scale = np.sqrt((A * A).mean(axis=0))
+    scale[scale < 1e-9] = 1.0
+    A = A / scale
+    gram = A.T @ A / len(X)
+    np.fill_diagonal(gram, np.diag(gram) + 1e-9)  # keeps the inverse finite
+    inv = np.linalg.inv(gram)
+    sd = np.sqrt(np.diag(inv))
+    sub = inv / np.outer(sd, sd)
+    sub = (sub + sub.T) / 2.0
+    corr = np.eye(n)
+    corr[np.ix_(active, active)] = sub
+    return corr.tolist()
+
+
+def _joint_blend(
+    current: list[float], batch: list[float], std_err: list[float],
+    corr: list[list[float]], prior_var: float, caps: list[float],
+) -> tuple[list[float], list[float]]:
+    """K = P(P+R)⁻¹ over the estimated coefficients, P = prior_var·I.
+
+    A step cap shrinks the whole step, not one coefficient of it; clipping
+    them separately would undo the point of moving them together.
+    """
+    n = len(current)
+    blended, gains = list(current), [0.0] * n
+    active = [i for i in range(n) if i < len(std_err) and math.isfinite(std_err[i])]
+    if not active:
+        return blended, gains
+    se = np.asarray([std_err[i] for i in active])
+    R = np.asarray(corr)[np.ix_(active, active)] * np.outer(se, se)
+    eye = np.eye(len(active))
+    K = prior_var * np.linalg.inv(prior_var * eye + R + 1e-12 * eye)
+    step = K @ np.asarray([batch[i] - current[i] for i in active])
+    shrink = min(
+        [1.0] + [caps[i] / abs(d) for i, d in zip(active, step) if abs(d) > caps[i]]
+    )
+    for j, i in enumerate(active):
+        blended[i] = current[i] + float(step[j]) * shrink
+        gains[i] = float(K[j, j])
+    return blended, gains
+
+
 def compute_blended_update(
     result: BatchResult,
     prior_std: float = DEFAULT_PRIOR_STD,
@@ -4200,6 +4260,12 @@ def compute_blended_update(
     the coefficient strongly.  When σ²_batch is large (uncertain), K → 0
     and the current value holds.  Held features (σ²_batch = ∞) always
     get K = 0.
+
+    When *result.beta_corr* is available the same fusion is done jointly
+    (matrix gain), so coefficients whose errors are linked move together.
+    One at a time, cold-only data could move the slope without the intercept
+    that offsets it, and FF jumped far outside both the old and new model
+    (production 2026-12-20: ΔFF = +20 °C).
 
     Safety net: per-coefficient step cap of ±max_step regardless of gain.
     If *max_step_per_feature* is provided, each coefficient uses its own
@@ -4233,6 +4299,18 @@ def compute_blended_update(
         if abs(delta) > step_cap:
             delta = step_cap if delta > 0 else -step_cap
         blended[i] = current[i] + delta
+
+    corr = result.beta_corr
+    if _NUMPY_AVAILABLE and len(corr) == n:
+        blended, gains = _joint_blend(
+            list(current[:n]), list(batch[:n]), std_err, corr, prior_var,
+            [
+                max_step_per_feature[i]
+                if max_step_per_feature is not None and i < len(max_step_per_feature)
+                else max_step
+                for i in range(n)
+            ],
+        )
 
     result.beta_blended = blended
     result.blend_gains = gains
