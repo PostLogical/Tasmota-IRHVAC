@@ -4686,8 +4686,9 @@ class TestConditionalIntegration:
 
         Even though error is positive (room below target), the HP at
         setpoint=16 when room=19°C has zero output (16 < 19 → HP thermostat
-        off).  Integration should stay frozen until the setpoint rises
-        above the room temperature.
+        off).  Integration stays frozen until the setpoint rises above the
+        room temperature, or until the room has been stuck for
+        UNDERSERVED_IDLE_RECOVERY_MINUTES (see test_overtemp_regime_gate).
         """
         config = make_pi_config()
         entity = FakePIEntity(config)

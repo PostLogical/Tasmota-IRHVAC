@@ -1146,3 +1146,134 @@ def test_rate_noise_floor_calibration_threshold_has_headroom():
         f"{sigma_rate:.4f} °C/min; threshold={threshold} = "
         f"{abs(threshold)/sigma_rate:.2f}σ below zero."
     )
+
+
+# ── Cold-room lockout (production 2026-12-30: 7.5 h at 16°C, room → 60°F) ──
+
+
+def _cold_idle_entity(*, mode: HVACMode, desired: float, room: float,
+                      setpoint: int, integral: float):
+    entity = _make_entity(mode=mode)
+    pi = entity._pi
+    pi._desired_temp = desired
+    pi._cal_midpoint_warmup_pending = False
+    entity._attr_current_temperature = room
+    pi._hp_setpoint = setpoint
+    pi._pi_integral = integral
+    return entity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,desired,room,setpoint,rate", [
+    (HVACMode.HEAT, 17.8, 16.9, 16, -0.006),
+    (HVACMode.COOL, 25.0, 26.0, 30, 0.006),
+])
+async def test_regime_does_not_enter_on_wrong_side_of_desired(
+    mode, desired, room, setpoint, rate,
+):
+    """An under-served room must never be forced to the idle setpoint, even
+    with the HP estimated idle (latch armed) and the room rate flat."""
+    entity = _cold_idle_entity(
+        mode=mode, desired=desired, room=room, setpoint=setpoint, integral=0.0)
+    pi = entity._pi
+    _warm_rate_window(pi, current_c=room, target_rate=rate)
+    await _tick(pi)
+    assert pi._uncontrollable_entry_latch is True  # latch alone is not enough
+    assert pi._overtemp_regime is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,desired,room,setpoint,integral,sign", [
+    (HVACMode.HEAT, 17.8, 16.6, 16, -8.0, 1),
+    (HVACMode.COOL, 25.0, 26.4, 30, 8.0, -1),
+])
+async def test_integral_recovers_when_underserved_and_hp_idle(
+    mode, desired, room, setpoint, integral, sign,
+):
+    """HP idle + room on the wrong side of desired: the integral must move
+    toward more output, or nothing ever restarts the HP."""
+    entity = _cold_idle_entity(
+        mode=mode, desired=desired, room=room, setpoint=setpoint,
+        integral=integral)
+    pi = entity._pi
+    mono = 1000.0
+    for _ in range(19):  # 57 min: normal cycling, freeze still holds
+        await _tick(pi, mono=mono)
+        mono += 180.0
+    assert abs(pi._pi_integral - integral) < 0.1
+    for _ in range(20):
+        pi._hp_setpoint = setpoint
+        await _tick(pi, mono=mono)
+        mono += 180.0
+    assert sign * (pi._pi_integral - integral) > 2.0
+
+
+@pytest.mark.asyncio
+async def test_underserved_timer_resets_when_room_recovers():
+    """The hour must be continuous; a visit to target restarts it."""
+    entity = _cold_idle_entity(
+        mode=HVACMode.HEAT, desired=17.8, room=16.6, setpoint=16, integral=-8.0)
+    pi = entity._pi
+    await _tick(pi)
+    assert pi._underserved_idle_minutes == pytest.approx(3.0)
+    entity._attr_current_temperature = 17.8
+    await _tick(pi, mono=1180.0)
+    assert pi._underserved_idle_minutes == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,desired,room,setpoint,ff,sign", [
+    # restart needs sp > room + 0.3 → 18 (heat); sp < room - 0.3 → 24 (cool)
+    (HVACMode.HEAT, 21.0, 17.4, 16, 0.0, 1),
+    (HVACMode.COOL, 21.0, 24.6, 30, 0.0, -1),
+])
+async def test_idle_recovery_stops_at_hp_restart_setpoint(
+    mode, desired, room, setpoint, ff, sign,
+):
+    """Recovery is bounded: while the command has not actuated, the
+    integral may reach the restart setpoint but must not wind past it."""
+    entity = _cold_idle_entity(
+        mode=mode, desired=desired, room=room, setpoint=setpoint,
+        integral=-sign * 60.0)
+    pi = entity._pi
+    pi._pi_ff_enabled = False
+    pi._ff_offset = ff
+    mono = 1000.0
+    for _ in range(300):
+        pi._hp_setpoint = setpoint  # command never actuates → HP stays idle
+        await _tick(pi, mono=mono)
+        mono += 180.0
+    restart_sp = 18.0 if sign > 0 else 24.0
+    assert pi._last_raw_setpoint == pytest.approx(restart_sp, abs=0.05)
+
+
+@pytest.mark.asyncio
+async def test_integral_stays_frozen_when_idle_within_deadband():
+    """Just below desired with the HP idle keeps the existing freeze."""
+    entity = _cold_idle_entity(
+        mode=HVACMode.HEAT, desired=20.0, room=19.95, setpoint=18,
+        integral=-8.0)
+    pi = entity._pi
+    assert pi._pi_deadband > 0.05
+    await _tick(pi)
+    assert pi._integration_frozen is True
+
+
+@pytest.mark.asyncio
+async def test_integral_stays_frozen_during_probe_when_room_cold():
+    """A probe turns the HP down on purpose; its error is not PI evidence."""
+    from custom_components.tasmota_irhvac.pi.regime_probe import ProbeState
+
+    entity = _cold_idle_entity(
+        mode=HVACMode.HEAT, desired=20.0, room=18.5, setpoint=22, integral=-8.0)
+    pi = entity._pi
+    probe = pi._regime_probe
+    probe._enabled = True
+    probe._state = ProbeState.PROBE
+    probe._phase_start_mono = 900.0
+    probe._probe_hp_setpoint = 22
+    probe._probe_current_c = 18.5
+    probe._probe_is_heating = True
+    probe._probe_rates = []
+    await _tick(pi)
+    assert pi._integration_frozen is True
