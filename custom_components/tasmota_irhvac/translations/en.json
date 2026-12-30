@@ -832,6 +832,7 @@
           "data": {
             "name": "Name",
             "entity_id": "Climate Entity",
+            "failure_entity": "Failure Sensor (optional)",
             "seed_heat": "Seed (Heating)",
             "seed_cool": "Seed (Cooling)",
             "failure_threshold": "Failure Threshold (seconds)",
@@ -842,6 +843,7 @@
           "data_description": {
             "name": "Display name (e.g., 'Pellet Stove', 'Oil Boiler Zone 1').",
             "entity_id": "The climate entity of the supplemental heat source.",
+            "failure_entity": "A binary sensor that is on when the source is asked for heat but cannot deliver it (e.g., out of pellets). While on, the HP takes control and nothing is learned.",
             "seed_heat": "How much does this source warm your room? (°C of HP setpoint equivalent, e.g., 3.0). Positive = warms room.",
             "seed_cool": "How much does this source warm your room in cooling mode? Usually same as heating. Positive = warms room.",
             "failure_threshold": "Seconds the room must stay below HP desired before the HP assists. Default 900 (15 minutes).",
@@ -856,6 +858,7 @@
           "data": {
             "name": "Name",
             "entity_id": "Climate Entity",
+            "failure_entity": "Failure Sensor (optional)",
             "seed_heat": "Seed (Heating)",
             "seed_cool": "Seed (Cooling)",
             "failure_threshold": "Failure Threshold (seconds)",
@@ -866,6 +869,7 @@
           "data_description": {
             "name": "Display name (e.g., 'Pellet Stove', 'Oil Boiler Zone 1').",
             "entity_id": "The climate entity of the supplemental heat source.",
+            "failure_entity": "A binary sensor that is on when the source is asked for heat but cannot deliver it (e.g., out of pellets). While on, the HP takes control and nothing is learned.",
             "seed_heat": "How much does this source warm your room? (°C of HP setpoint equivalent, e.g., 3.0). Positive = warms room.",
             "seed_cool": "How much does this source warm your room in cooling mode? Usually same as heating. Positive = warms room.",
             "failure_threshold": "Seconds the room must stay below HP desired before the HP assists. Default 900 (15 minutes).",

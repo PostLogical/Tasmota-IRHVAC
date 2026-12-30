@@ -123,6 +123,7 @@ from .const import (
     CONF_PI_MODEL_INPUTS,
     CONF_SUPPLEMENTAL_AUTO_MODEL_INPUT,
     CONF_SUPPLEMENTAL_ENTITY,
+    CONF_SUPPLEMENTAL_FAILURE_ENTITY,
     CONF_SUPPLEMENTAL_FAILURE_THRESHOLD,
     CONF_SUPPLEMENTAL_NAME,
     CONF_SUPPLEMENTAL_RECOVERY_MARGIN,
@@ -1433,6 +1434,9 @@ class SupplementalSourceSubentryFlow(ConfigSubentryFlow):
                     vol.Required(CONF_SUPPLEMENTAL_ENTITY): EntitySelector(
                         EntitySelectorConfig(domain=["climate"])
                     ),
+                    vol.Optional(CONF_SUPPLEMENTAL_FAILURE_ENTITY): EntitySelector(
+                        EntitySelectorConfig(domain=["binary_sensor", "input_boolean"])
+                    ),
                     vol.Optional(
                         CONF_SUPPLEMENTAL_SEED_HEAT, default=DEFAULT_SUPPLEMENTAL_SEED
                     ): NumberSelector(
@@ -1488,6 +1492,9 @@ class SupplementalSourceSubentryFlow(ConfigSubentryFlow):
                         vol.Required(CONF_SUPPLEMENTAL_NAME): TextSelector(),
                         vol.Required(CONF_SUPPLEMENTAL_ENTITY): EntitySelector(
                             EntitySelectorConfig(domain=["climate"])
+                        ),
+                        vol.Optional(CONF_SUPPLEMENTAL_FAILURE_ENTITY): EntitySelector(
+                            EntitySelectorConfig(domain=["binary_sensor", "input_boolean"])
                         ),
                         vol.Optional(
                             CONF_SUPPLEMENTAL_SEED_HEAT, default=DEFAULT_SUPPLEMENTAL_SEED

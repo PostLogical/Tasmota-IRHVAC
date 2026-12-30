@@ -144,3 +144,42 @@ async def test_stove_stopping_during_a_restart_still_hands_over():
     await rig.pi.async_added_to_hass(old)
     assert await rig.tick() is True
     assert await rig.tick() is False
+
+
+@pytest.mark.asyncio
+async def test_failed_source_gives_the_heat_pump_control_at_once():
+    """Out of pellets with the thermostat still in heat mode (2026-12-29)."""
+    rig = _Rig(failure_entity=FAILED)
+    rig.states[FAILED] = "off"
+    for _ in range(4):
+        await rig.tick()
+    assert rig.pi._supplemental.tracking_mode
+    rig.states[FAILED] = "on"
+    assert await rig.tick() is True
+    assert not rig.pi._supplemental.tracking_mode
+    rig.states[FAILED] = "off"
+    await rig.tick()
+    assert rig.pi._supplemental.tracking_mode
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_learned_while_the_source_has_failed():
+    rig = _Rig(room=19.8, desired=20.0, setpoint=22.0, failure_entity=FAILED)
+    rig.states[FAILED] = "on"
+    await rig.tick()
+    assert len(rig.pi._greybox_buffer) == 0
+    assert rig.pi._last_observation_context.rejection_reason == "supplemental_failed"
+    # A stale "failed" with the stove switched off blocks nothing.
+    rig.states[STOVE] = "off"
+    await rig.tick()
+    assert len(rig.pi._greybox_buffer) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [None, "unavailable", "unknown"])
+async def test_missing_failure_sensor_falls_back_to_the_thermostat(state):
+    rig = _Rig(failure_entity=FAILED)
+    if state:
+        rig.states[FAILED] = state
+    await rig.tick()
+    assert rig.pi._supplemental.tracking_mode

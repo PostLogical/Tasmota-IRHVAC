@@ -97,6 +97,7 @@ from ..const import (
     DEFAULT_PATH4_SUSTAINED_MINUTES,
     DEFAULT_PATH4_SUSTAINED_OVERTEMP_C,
     HP_ESTIMATED_HYSTERESIS_C,
+    CONF_SUPPLEMENTAL_FAILURE_ENTITY,
     ROOM_SENSOR_STUCK_HOURS,
     DEFAULT_PI_BATCH_WLS_ENABLED,
     DEFAULT_PI_DEADBAND,
@@ -5678,8 +5679,12 @@ class PIController:
         )
         _LOGGER.info("Learning snapshot restored")
 
-    def _resolve_active_supplemental_sources(self) -> list[str]:
-        """Resolve which supplemental sources are currently active from HA state."""
+    def _resolve_active_supplemental_sources(self, *, failed: bool = False) -> list[str]:
+        """Names of the switched-on sources that work (or, on request, failed).
+
+        A source is failed while its optional failure entity is on.  If that
+        entity is missing or unavailable, the source is taken as working.
+        """
         active: list[str] = []
         for source in self._supplemental.source_configs:
             if not source.get("input_enabled", True):
@@ -5691,7 +5696,10 @@ class PIController:
             if state is None or state.state in ("unavailable", "unknown"):
                 continue
             if state.state in ("heat", "cool"):
-                active.append(source.get("name", entity_id))
+                failure_id = source.get(CONF_SUPPLEMENTAL_FAILURE_ENTITY)
+                failure = self._hass.states.get(failure_id) if failure_id else None
+                if (failure is not None and failure.state == STATE_ON) == failed:
+                    active.append(source.get("name", entity_id))
         return active
 
     def _evaluate_supplemental_override(self, error_c: float, now_mono: float) -> bool:
@@ -5704,8 +5712,12 @@ class PIController:
         if result.should_reset_hold_timer:
             self._last_setpoint_change_time = None
         # While deferring, ``_hp_setpoint`` is not what the unit is running.
+        # A failed source leaves unmodelled heat behind it and may relight.
         self._learning_block = (
-            "supplemental_deferring" if self._supplemental.tracking_mode else None
+            "supplemental_deferring" if self._supplemental.tracking_mode
+            else "supplemental_failed"
+            if self._resolve_active_supplemental_sources(failed=True)
+            else None
         )
         if self._learning_block is not None:
             self._plant_id.cancel_observation()

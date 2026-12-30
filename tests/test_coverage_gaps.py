@@ -3813,10 +3813,13 @@ class TestSupplementalSourceReconfigure:
                 "failure_threshold": 1800,
                 "recovery_margin": 0.5,
                 "auto_model_input": False,
+                "failure_entity": "binary_sensor.stove_failed",
             },
         )
         # async_update_reload_and_abort returns ABORT type
         assert result["type"] == FlowResultType.ABORT
+        data = entry.subentries[sub_id].data
+        assert data["failure_entity"] == "binary_sensor.stove_failed"
 
 
 # ── climate.py: dict config backward compat (lines 572-573) ─────────
