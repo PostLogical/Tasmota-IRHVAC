@@ -675,6 +675,12 @@ _OUTDOOR_DELTA_COLD_START_TAU_S = 14400.0  # 4 hours
 # on small buffers and loosens on large ones — unlike a fixed R² floor.
 
 
+def is_railed_tau(tau: float, input_role: str | None) -> bool:
+    """True when *tau* sits at its role's search ceiling (not identifiable)."""
+    search_max = _TAU_SEARCH_MAX_BY_ROLE.get(input_role or "", _TAU_SEARCH_MAX)
+    return search_max > 0 and (search_max - tau) / search_max < _TAU_BOUNDARY_FRACTION
+
+
 @dataclass(frozen=True)
 class LagTauDiagnostic:
     """Per-input τ search diagnostics from one batch run.
@@ -1123,10 +1129,7 @@ def _detect_optimal_tau(
     # Raue 2009 practical-non-identifiability signal — the optimizer has
     # no interior preference, so the reported value is the rail itself,
     # not an estimate.  See module-level rationale on _TAU_SEARCH_MAX_BY_ROLE.
-    boundary_hit = (
-        search_max > 0
-        and (search_max - tau_opt) / search_max < _TAU_BOUNDARY_FRACTION
-    )
+    boundary_hit = is_railed_tau(tau_opt, input_role)
 
     # Apply acceptance gates: BIC first, then sub-floor snap, then
     # boundary-hit (only after BIC and floor pass — a bic_failed rail-hit

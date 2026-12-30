@@ -40,7 +40,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 import math
 
-from .batch_learning import WLS_FIT_RATE_CEILING, BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, is_fit_eligible, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
+from .batch_learning import WLS_FIT_RATE_CEILING, BatchResult, BufferAddResult, CollinearGroup, DiversityAwareBuffer, HourlyResidualPattern, Observation, analyze_residuals_by_hour, build_feature_vector_from_raw, compute_belsley_diagnostics, fuse_batch_greybox, is_fit_eligible, is_railed_tau, weighted_least_squares, weighted_least_squares_rate, compare_and_report, compute_blended_update
 from .greybox_buffer import GreyboxBuffer
 from .greybox_observer import (
     GreyboxBridgeResult,
@@ -689,6 +689,11 @@ class PIController:
                 "suppress_learning": True,  # Learning deferred per research
                 "_auto_supplemental": True,  # Internal flag for filtering
             })
+        # Configured lags, kept because confirmed detections overwrite
+        # ``m_input["lag_tau"]`` in place; a reset needs the originals back.
+        self._configured_lag_taus: list[float] = [
+            float(m.get("lag_tau", 0) or 0) for m in self._model_inputs
+        ]
         # ── Feature layout: single source of truth for vector structure ──
         # Convention: user-facing seeds are positive for "warms room".
         # Internal β = -seed (HP backs off when source warms room).
@@ -2584,51 +2589,8 @@ class PIController:
         if data.detected_lag_tau:
             self._detected_lag_tau = dict(data.detected_lag_tau)
             self._detected_lag_tau_count = dict(data.detected_lag_tau_counts)
-            for j, m_input in enumerate(self._model_inputs):
-                name = m_input.get("name", m_input.get("entity_id", ""))
-                best_tau: float | None = None
-                best_count = 0
-                best_mode: str | None = None
-                for mode_tag in ("heat", "cool"):
-                    key = f"{name}:{mode_tag}"
-                    cnt = self._detected_lag_tau_count.get(key, 0)
-                    if cnt >= 2 and cnt > best_count and key in self._detected_lag_tau:
-                        best_tau = self._detected_lag_tau[key]
-                        best_count = cnt
-                        best_mode = mode_tag
-                if best_tau is not None and best_mode is not None:  # pragma: no branch — best_tau/best_mode None only on cold start with no detections
-                    coeff_idx = j + 2
-                    rls_for_mode = (
-                        self._rls_heat if best_mode == "heat" else self._rls_cool
-                    )
-                    if (
-                        coeff_idx < rls_for_mode.n
-                        and not rls_for_mode.frozen[coeff_idx]
-                    ):
-                        m_input["lag_tau"] = best_tau
-            # outdoor_delta is feature index 1 but NOT a member of
-            # _model_inputs, so the loop above (which only reaches feature
-            # indices >= 2) can never re-apply its tau.  Re-apply the best
-            # confirmed OD tau directly, mirroring the live batch writer
-            # (pi_controller ~1985, applies once _TAU_CONFIRM_COUNT=2
-            # detections agree — no frozen gate, since beta_outdoor is
-            # always identifiable / frozen_at_init=False).  Without this the
-            # restored beta_outdoor — identified against EMA-smoothed OD —
-            # multiplies raw OD every tick until the next batch re-detects.
-            od_best_tau: float | None = None
-            od_best_count = 0
-            for mode_tag in ("heat", "cool"):
-                key = f"outdoor_delta:{mode_tag}"
-                cnt = self._detected_lag_tau_count.get(key, 0)
-                if (
-                    cnt >= 2
-                    and cnt > od_best_count
-                    and key in self._detected_lag_tau
-                ):
-                    od_best_tau = self._detected_lag_tau[key]
-                    od_best_count = cnt
-            if od_best_tau is not None:
-                self._inputs.outdoor_delta_tau = od_best_tau
+            self._drop_railed_lag_taus()
+            self._apply_confirmed_lag_taus()
         # Restore plant estimate and recompute IMC gains
         if self._plant_id.enabled:
             restore_data = data.plant_identifier_state or {}
@@ -3862,6 +3824,12 @@ class PIController:
                 TickEventKind.BUFFER_RESET,
                 BufferResetPayload(buffer="wls_cool", reason=reason, before_count=before),
             )
+        # Learned lags came from the data just erased.
+        for key in list(self._detected_lag_tau):
+            if mode is None or key.endswith(f":{mode}"):
+                del self._detected_lag_tau[key]
+                self._detected_lag_tau_count.pop(key, None)
+        self._apply_confirmed_lag_taus()
         self._last_batch_result = None
         self._last_batch_timestamp = None
         self._last_batch_wallclock = ""
@@ -5456,6 +5424,59 @@ class PIController:
             "%sSubsystem %s: %s → %s",
             self._log_prefix, subsystem, old, enabled,
         )
+
+    def _drop_railed_lag_taus(self) -> None:
+        """Forget persisted taus that sit at the search ceiling.
+
+        A rail value means "not identifiable", not "long lag".  The live path
+        no longer records them, but older saves still carry them.
+        """
+        roles = {
+            m.get("name", m.get("entity_id", "")): m.get("input_role")
+            for m in self._model_inputs
+        }
+        roles["outdoor_delta"] = "outdoor_delta"
+        for key, tau in list(self._detected_lag_tau.items()):
+            if is_railed_tau(tau, roles.get(key.rpartition(":")[0])):
+                _LOGGER.info(
+                    "%sDropping saved lag-tau at search ceiling: %s τ=%.0fs",
+                    self._log_prefix, key, tau,
+                )
+                del self._detected_lag_tau[key]
+                self._detected_lag_tau_count.pop(key, None)
+
+    def _best_confirmed_lag_tau(self, name: str) -> tuple[float, str] | None:
+        """Most-confirmed (tau, mode) for a feature; needs 2+ detections."""
+        best: tuple[float, str] | None = None
+        best_count = 1
+        for mode_tag in ("heat", "cool"):
+            key = f"{name}:{mode_tag}"
+            count = self._detected_lag_tau_count.get(key, 0)
+            if count > best_count and key in self._detected_lag_tau:
+                best = (self._detected_lag_tau[key], mode_tag)
+                best_count = count
+        return best
+
+    def _apply_confirmed_lag_taus(self) -> None:
+        """Point every lag filter at its confirmed tau, else its configured one.
+
+        The current mode may be unknown (restore), so the mode with more
+        confirmations wins.  For model inputs the tau is applied only when
+        that mode's β is unfrozen: a free-β tau on a held-β filter is a
+        joint-identifiability mismatch.  outdoor_delta is feature 1, not a
+        model input, and its β is always identifiable, so it has no such gate.
+        """
+        for j, m_input in enumerate(self._model_inputs):
+            tau = self._configured_lag_taus[j]
+            best = self._best_confirmed_lag_tau(
+                m_input.get("name", m_input.get("entity_id", "")))
+            if best is not None:
+                rls = self._rls_heat if best[1] == "heat" else self._rls_cool
+                if j + 2 < rls.n and not rls.frozen[j + 2]:
+                    tau = best[0]
+            m_input["lag_tau"] = tau
+        best = self._best_confirmed_lag_tau("outdoor_delta")
+        self._inputs.outdoor_delta_tau = best[0] if best is not None else 0.0
 
     def _reset_seeds(self, mode: str | None = None) -> None:
         """Reset RLS models to seed values from config (no integral change)."""
