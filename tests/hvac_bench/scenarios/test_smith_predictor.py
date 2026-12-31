@@ -46,19 +46,18 @@ HP_LAG = 15.0  # minutes — must match pi_response_lag default
 def _make_imc_controller(profile: HouseProfile):
     """IMC-only controller (no Smith predictor — tau_seed=0 disables Smith).
 
-    Uses the same IMC gains as the Smith controller would compute (λ=L/3)
-    but sets them manually so tau_seed stays 0 and Smith is not created.
+    Uses the same gains as the Smith controller (Kp from IMC with λ=L/3, Ki
+    left at its default) but sets Kp manually so tau_seed stays 0 and Smith
+    is not created.  Any difference in the results is then Smith's.
     """
     seed = profile.true_seed
     lag = HP_LAG
     lam = lag / 3.0  # matches actual default λ=L/3
     kp = profile.tau_minutes / (lam + lag)
-    ki = 3.0 * kp / profile.tau_minutes
     return TasmotaPIAdapter({
         "pi_outdoor_seed_heat": seed,
         "pi_outdoor_seed_cool": seed,
         "pi_kp": kp,
-        "pi_ki": ki,
     })
 
 

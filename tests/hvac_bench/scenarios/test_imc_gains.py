@@ -111,7 +111,7 @@ class TestIMCNoRegression:
     """Snapshot-pin flat-PI vs IMC metrics across profiles + scenarios.
 
     Regression detection via snapshot drift.  Structural IMC claims
-    (Kp scales with τ, Ki ≈ 9/(4L); Skogestad SIMC §4) tested in
+    (Kp scales with τ, Ki as configured; Skogestad SIMC §4) tested in
     TestIMCGainScaling.
     """
 
@@ -246,18 +246,11 @@ class TestIMCGainScaling:
                 f"Kp={kps[i]:.2f}→{kps[i+1]:.2f}"
             )
 
-    def test_ki_consistent_across_profiles(self, bench_metrics, num_regression):
-        """Ki = 3·Kp/τ — with λ=L/3 (fixed), Ki converges as τ grows.
-
-        Ki = 3·τ/((L/3+L)·τ) = 3/(4L/3) = 9/(4L) ≈ 0.15 for L=15.
-        All profiles should have Ki near this value.
-        """
+    def test_ki_is_the_configured_one_on_every_profile(self, bench_metrics, num_regression):
+        """Gain scheduling sets Kp only; Ki stays what the user configured."""
         for name, profile in QUICK_PROFILES.items():
-            ctrl = _make_imc_controller(profile)
-            ki = ctrl._pi._pi_ki
-            assert 0.10 < ki < 0.20, (
-                f"{name}: Ki={ki:.4f} outside expected range 0.10-0.20"
-            )
+            pi = _make_imc_controller(profile)._pi
+            assert pi._pi_ki == pi._pi_ki_config, name
 
 
 # ── Aggregate metric comparison ──────────────────────────────────────────
