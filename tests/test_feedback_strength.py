@@ -105,6 +105,37 @@ async def test_controller_uses_and_persists_trust(hass, setup_pi_integration):
     assert saved["feedback_trust"]["heat"] == pytest.approx(1.0, abs=0.2)
 
 
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+async def test_dead_time_prediction_never_reverses_the_push(
+    hass, setup_pi_integration, monkeypatch, sign,
+):
+    """A cold room was pushed 2.3 °C colder because the predictor expected
+    more rise than was missing.  A prediction may withdraw the push only."""
+    pi = await _pi(hass, setup_pi_integration)
+    target = pi.desired_temp_celsius
+    hass.states.async_set("sensor.room_temp", str(target - sign * 1.2), _CELSIUS)
+    await hass.async_block_till_done()
+    pi._sensor_filtered = target - sign * 1.2
+
+    class Predictor:
+        correction = sign * 3.0
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    pi._smith = Predictor()
+    pushed = []
+    p_term = pi._feedback.p_term
+
+    def spy(mode, error, **kw):
+        pushed.append(p_term(mode, error, **kw))
+        return pushed[-1]
+
+    monkeypatch.setattr(pi._feedback, "p_term", spy)
+    await pi.pi_tick()
+    assert pushed == [0.0]
+
+
 async def test_seed_reset_drops_trust_for_that_mode(hass, setup_pi_integration):
     pi = await _pi(hass, setup_pi_integration)
     pi._feedback.trust.update(heat=0.9, cool=0.8)

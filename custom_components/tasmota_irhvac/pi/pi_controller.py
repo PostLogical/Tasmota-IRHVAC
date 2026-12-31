@@ -7452,7 +7452,12 @@ class PIController:
             # feedforward is unproven (see feedback_strength).
             # Smith correction only applied when it prevents overshoot
             # (same sign as error) — don't fight recovery when signs differ.
-            effective_smith = smith_correction if smith_correction * error > 0 else 0.0
+            # It may withdraw the push but not reverse it: that would drive a
+            # cold room colder on a prediction.
+            effective_smith = (
+                math.copysign(min(abs(smith_correction), abs(error)), error)
+                if smith_correction * error > 0 else 0.0
+            )
             p_term = self._feedback.p_term(
                 feedback_mode, error - effective_smith, kp=self._pi_kp,
                 weight=self._pi_setpoint_weight, deadband=self._pi_deadband,
